@@ -115,3 +115,31 @@ enum ZagGuestPreferences {
         setBacksUpBeforeUpdate(false, for: bundle)
     }
 }
+
+/// Build 84: measured launch durations, from the Open action until LiveProcess
+/// reported its process (the guest bundle check, launch-copy publication and
+/// process start). The newest ten per app; nothing is estimated.
+enum ZagLaunchTiming {
+    private static let key = "ZagStore.containers.launchTimings"
+    static let kept = 10
+
+    static func record(_ seconds: TimeInterval, bundle: String) {
+        guard !bundle.isEmpty, seconds.isFinite, seconds > 0, seconds < 600 else { return }
+        var all = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        let list = ((all[bundle] as? [Double]) ?? []) + [seconds]
+        all[bundle] = Array(list.suffix(kept))
+        UserDefaults.standard.set(all, forKey: key)
+    }
+
+    static func samples(_ bundle: String) -> [Double] {
+        (UserDefaults.standard.dictionary(forKey: key)?[bundle] as? [Double]) ?? []
+    }
+
+    /// Median of the recorded launches, or nil with fewer than one sample.
+    static func median(_ bundle: String) -> Double? {
+        let sorted = samples(bundle).sorted()
+        guard !sorted.isEmpty else { return nil }
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+    }
+}

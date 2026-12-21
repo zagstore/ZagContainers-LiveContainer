@@ -685,16 +685,21 @@ enum ZagGuestSwitch {
 
 	/// Close every starting or running guest, then wait until each window is
 	/// cleaned up and each process is gone. Throws, opening nothing, on timeout.
-	static func closeRunningGuests(opening: String, timeout: TimeInterval = closeTimeout) async throws {
+	/// `opening` nil: Close All, nothing opens afterwards.
+	static func closeRunningGuests(opening: String?, timeout: TimeInterval = closeTimeout) async throws {
 		let names = running().map(displayName).joined(separator: ", ")
-		LCLaunchDiagnostics.record("guest-switch-close", detail: "closing \(names) to open \(opening)")
+		LCLaunchDiagnostics.record("guest-switch-close", detail: "closing \(names)" + (opening.map { " to open \($0)" } ?? ""))
 		if #available(iOS 16.0, *) {
 			for guest in running() { (guest.controller as? AppSceneViewController)?.zagClose() }
 		}
 		let deadline = Date().addingTimeInterval(timeout)
 		while !running().isEmpty {
 			guard Date() < deadline else {
-				LCLaunchDiagnostics.record("guest-switch-timeout", detail: "\(names) still running after \(Int(timeout)) s; \(opening) not opened")
+				LCLaunchDiagnostics.record("guest-switch-timeout", detail: "\(names) still running after \(Int(timeout)) s")
+				guard let opening else {
+					throw ZagGuestLaunchCopy.Refusal(reason: ZagRuntimeTextBridge.text(
+						"{0} didn't close within {1} seconds. Try again in a moment.", names, String(Int(timeout))))
+				}
 				throw ZagGuestLaunchCopy.Refusal(reason: ZagRuntimeTextBridge.text(
 					"{0} didn't close within {1} seconds, so {2} was not opened. Try again in a moment.", names, String(Int(timeout)), opening))
 			}
@@ -730,7 +735,9 @@ enum ZagGuestSwitch {
 						try await closeRunningGuests(opening: name)
 						status(nil)
 					}
+					let started = Date()
 					try await launch()
+					ZagLaunchTiming.record(Date().timeIntervalSince(started), bundle: model.appInfo.relativeBundlePath ?? "")
 				} catch {
 					failure(error.localizedDescription)
 				}

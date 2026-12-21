@@ -99,6 +99,7 @@ struct ZagContainersView: View {
 	@State private var switchRequest: ZagGuestSwitch.Request?
     /// Build 84: a backup chosen from the plus menu, waiting for confirmation.
     struct RestoreCandidate { let url: URL; let model: LCAppModel; let profile: String; let created: Date }
+    @State private var confirmCloseAll = false
     @State private var restoreCandidate: RestoreCandidate?
     private var restoreRequest: Binding<Bool> { presentation?.restore ?? .constant(false) }
 
@@ -127,6 +128,12 @@ struct ZagContainersView: View {
                       allowedContentTypes: [UTType(filenameExtension: ZagDataArchive.fileExtension) ?? .data, .data]) { result in
             guard case .success(let url) = result else { return }
             chooseRestore(url)
+        }
+        .alert(ZagRuntimeTextBridge.text("Close All Apps?"), isPresented: $confirmCloseAll) {
+            Button(ZagRuntimeTextBridge.text("Close All"), role: .destructive) { Task { await closeAll() } }
+            Button(ZagRuntimeTextBridge.text("Cancel"), role: .cancel) {}
+        } message: {
+            Text(ZagRuntimeTextBridge.text("Every running app closes. Their profile data is kept; anything not yet saved inside an app may be lost."))
         }
         .alert(ZagRuntimeTextBridge.text("Restore Backup?"), isPresented: Binding(
             get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } })) {
@@ -359,6 +366,14 @@ struct ZagContainersView: View {
                         Text(ZagRuntimeTextBridge.text("Running") + " \(groups.running.count)/2").font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
+                    if !groups.running.isEmpty {
+                        Button { confirmCloseAll = true } label: {
+                            Label(ZagRuntimeTextBridge.text("Close All"), systemImage: "xmark.circle").font(.subheadline)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy != nil || switchRequest != nil)
+                        .padding(.trailing, 12)
+                    }
                     Menu {
                         Button { sortMode = "name" } label: { Label(ZagRuntimeTextBridge.text("Name"), systemImage: sortMode == "name" ? "checkmark" : "textformat") }
                         Button { sortMode = "recent" } label: { Label(ZagRuntimeTextBridge.text("Recently Used"), systemImage: sortMode == "recent" ? "checkmark" : "clock") }
@@ -512,6 +527,14 @@ struct ZagContainersView: View {
         } catch {
             message = (ZagRuntimeTextBridge.text("Couldn’t Restore"), error.localizedDescription)
         }
+    }
+
+    private func closeAll() async {
+        guard busy == nil, !ZagGuestSwitch.inProgress else { return }
+        busy = ZagRuntimeTextBridge.text("Closing…")
+        defer { busy = nil }
+        do { try await ZagGuestSwitch.closeRunningGuests(opening: nil) }
+        catch { message = (ZagRuntimeTextBridge.text("Couldn’t Close"), error.localizedDescription) }
     }
 
     private func restore(_ candidate: RestoreCandidate) async {
@@ -1010,6 +1033,14 @@ struct ZagGuestDetailView: View {
 						Spacer()
 						Text(ZagGuestPreferences.displayName(model)).foregroundStyle(.secondary)
 					}
+			}
+			if let median = ZagLaunchTiming.median(bundleFolder) {
+				HStack {
+					Text(ZagRuntimeTextBridge.text("Typical Launch Time"))
+					Spacer()
+					Text(String(format: "%.1f s", median)).foregroundStyle(.secondary)
+				}
+				.accessibilityElement(children: .combine)
 			}
 			Toggle(ZagRuntimeTextBridge.text("Back Up Before Updates"), isOn: Binding(
 				get: { autoBackup },
