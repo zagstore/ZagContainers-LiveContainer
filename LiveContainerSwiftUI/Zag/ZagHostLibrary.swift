@@ -983,6 +983,22 @@ enum ZagGuestLaunchCopy {
 		}
 		let records = explicitRecords ?? recordsFolder
 		let source = privateRoot.appendingPathComponent(bundleName)
+		// Build 85: the launch copy is inventoried at the same time as the
+		// authoritative copy (it is checked against it afterwards exactly as
+		// before; only the waiting overlaps).
+		let launchTarget = root.appendingPathComponent(bundleName)
+		let early = EarlyInventory()
+		var targetInfo = stat()
+		if lstat(launchTarget.path, &targetInfo) == 0 {
+			early.group.enter()
+			DispatchQueue.global(qos: .userInitiated).async {
+				var reason: NSString?
+				let result = LCSharedUtils.zagGuestBundleInventory(atPath: launchTarget.path, reason: &reason)
+				early.store(result, reason)
+				early.group.leave()
+			}
+		}
+		defer { early.group.wait() }
 		var why: NSString?
 		guard let inventory = LCSharedUtils.zagGuestBundleInventory(atPath: source.path, reason: &why),
 			  let files = inventory["files"] as? [String: String], let digest = inventory["digest"] as? String else {
@@ -1005,7 +1021,9 @@ enum ZagGuestLaunchCopy {
 				throw Refusal(reason: "The installed guest no longer matches what was installed (\(mismatch)). It was not launched; reinstall it from its package.")
 			}
 			action = "verified"
-			return try publish(bundleName: bundleName, source: source, root: root, inventory: inventory, digest: digest, files: files, action: action)
+			early.group.wait()
+			return try publish(bundleName: bundleName, source: source, root: root, inventory: inventory, digest: digest, files: files, action: action,
+							   early: early.value)
 		} else {
 			let settings = (try? Data(contentsOf: source.appendingPathComponent(settingsFile)))
 				.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] } ?? [:]
@@ -1022,7 +1040,9 @@ enum ZagGuestLaunchCopy {
 			try recordData(files: baseline, origin: "baseline").write(to: records.appendingPathComponent(bundleName + ".plist"), options: .atomic)
 			action = "baseline-recorded"
 		}
-		return try publish(bundleName: bundleName, source: source, root: root, inventory: inventory, digest: digest, files: files, action: action)
+		early.group.wait()
+		return try publish(bundleName: bundleName, source: source, root: root, inventory: inventory, digest: digest, files: files, action: action,
+						   early: early.value)
 	}
 
 	/// Upstream LiveContainer's generated icon cache file names. Builds before 65
@@ -1064,8 +1084,18 @@ enum ZagGuestLaunchCopy {
 		return try publish(bundleName: bundleName, source: source, root: root, inventory: inventory, digest: digest, files: files, action: action + ", verified")
 	}
 
+	/// The launch copy's inventory, taken while the authoritative copy was checked.
+	final class EarlyInventory: @unchecked Sendable {
+		let group = DispatchGroup()
+		private let lock = NSLock()
+		private var result: (inventory: [AnyHashable: Any]?, reason: NSString?)?
+		func store(_ inventory: [AnyHashable: Any]?, _ reason: NSString?) { lock.lock(); result = (inventory, reason); lock.unlock() }
+		var value: (inventory: [AnyHashable: Any]?, reason: NSString?)? { lock.lock(); defer { lock.unlock() }; return result }
+	}
+
 	private static func publish(bundleName: String, source: URL, root: URL, inventory: [AnyHashable: Any], digest: String,
-								files: [String: String], action initialAction: String) throws -> Prepared {
+								files: [String: String], action initialAction: String,
+								early: (inventory: [AnyHashable: Any]?, reason: NSString?)? = nil) throws -> Prepared {
 		var action = initialAction
 		let fm = FileManager.default
 		try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -1076,7 +1106,12 @@ enum ZagGuestLaunchCopy {
 		var info = stat()
 		if lstat(target.path, &info) == 0 {
 			targetExists = true
-			current = LCSharedUtils.zagGuestBundleInventory(atPath: target.path, reason: &targetReason)
+			if let early {
+				current = early.inventory
+				targetReason = early.reason
+			} else {
+				current = LCSharedUtils.zagGuestBundleInventory(atPath: target.path, reason: &targetReason)
+			}
 		}
 		if let current, current["digest"] as? String == digest {
 			return Prepared(digest: digest, action: action + ", launch copy verified", fileCount: files.count)

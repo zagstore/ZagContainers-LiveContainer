@@ -6,6 +6,7 @@
 #include <fts.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <stdatomic.h>
 
 NSString *const ZagGuestSettingsFile = @"LCAppInfo.plist";
 static const NSUInteger ZagSealMaximumEntries = 200000;
@@ -59,7 +60,7 @@ NSString *ZagGuestBundleDigest(NSDictionary<NSString *, NSString *> *files, NSAr
 }
 
 static const size_t ZagHashChunk = 1 << 20;
-static NSString *ZagHashFile(const char *path, const struct stat *expected, unsigned long long *total, unsigned char *buffer, NSString **reason) {
+static NSString *ZagHashFile(const char *path, const struct stat *expected, _Atomic unsigned long long *total, unsigned char *buffer, NSString **reason) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) { *reason = @"could not be opened"; return nil; }
     struct stat now;
@@ -75,8 +76,9 @@ static NSString *ZagHashFile(const char *path, const struct stat *expected, unsi
         if (count < 0 && errno == EINTR) continue;
         if (count <= 0) break;
         fileBytes += (unsigned long long)count;
-        *total += (unsigned long long)count;
-        if (*total > ZagSealMaximumBytes) { close(fd); *reason = @"exceeds the size limit"; return nil; }
+        if (atomic_fetch_add(total, (unsigned long long)count) + (unsigned long long)count > ZagSealMaximumBytes) {
+            close(fd); *reason = @"exceeds the size limit"; return nil;
+        }
         CC_SHA256_Update(&context, buffer, (CC_LONG)count);
     }
     struct stat after;
@@ -95,6 +97,16 @@ static NSString *ZagHashFile(const char *path, const struct stat *expected, unsi
     return ZagHex(digest, sizeof(digest));
 }
 
+// Build 85: the walk is unchanged (one pass, no links followed, same refusals);
+// regular files found by it are then hashed by a few workers at once instead
+// of one after another. Every file still gets the same checks: opened without
+// following links, the same device and inode as the walk saw, and unchanged
+// size, modification and change times across the read. When several files
+// fail, the first one in walk order is reported, as before.
+static const NSUInteger ZagSealWorkers = 4;
+
+typedef struct { char *path; struct stat info; } ZagSealFile;
+
 NSDictionary *ZagGuestBundleInventory(NSString *root, NSString **reason) {
     NSString *base = root.stringByStandardizingPath;
     struct stat rootInfo;
@@ -107,12 +119,11 @@ NSDictionary *ZagGuestBundleInventory(NSString *root, NSString **reason) {
     FTS *fts = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
     if (!fts) { free(paths[0]); if (reason) *reason = @"the guest bundle could not be read"; return nil; }
 
-    unsigned char *buffer = malloc(ZagHashChunk);
-    if (!buffer) { fts_close(fts); free(paths[0]); if (reason) *reason = @"not enough memory to verify the guest"; return nil; }
-    NSMutableDictionary<NSString *, NSString *> *files = [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *directories = [NSMutableArray array];
-    unsigned long long total = 0;
-    NSString *failure = nil;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    size_t capacity = 256, count = 0;
+    ZagSealFile *found = malloc(capacity * sizeof(ZagSealFile));
+    NSString *failure = found ? nil : @"not enough memory to verify the guest";
     FTSENT *entry;
     while (!failure) {
         errno = 0;
@@ -131,16 +142,22 @@ NSDictionary *ZagGuestBundleInventory(NSString *root, NSString **reason) {
         if (entry->fts_pathlen > baseLength + 1 && entry->fts_path[baseLength] == '/')
             relative = [NSString stringWithUTF8String:entry->fts_path + baseLength + 1];
         if (!relative || !ZagSealNameIsSafe(relative)) { failure = @"the guest bundle contains an unsafe file name"; break; }
-        if (files.count + directories.count >= ZagSealMaximumEntries) { failure = @"the guest bundle has too many files"; break; }
+        if (count + directories.count >= ZagSealMaximumEntries) { failure = @"the guest bundle has too many files"; break; }
         switch (entry->fts_info) {
             case FTS_D:
                 [directories addObject:relative];
                 break;
             case FTS_F: {
-                NSString *why = nil;
-                NSString *hash = ZagHashFile(entry->fts_accpath, entry->fts_statp, &total, buffer, &why);
-                if (!hash) failure = [NSString stringWithFormat:@"%@ %@", relative, why];
-                else files[relative] = hash;
+                if (count == capacity) {
+                    ZagSealFile *grown = realloc(found, capacity * 2 * sizeof(ZagSealFile));
+                    if (!grown) { failure = @"not enough memory to verify the guest"; break; }
+                    found = grown; capacity *= 2;
+                }
+                found[count].path = strdup(entry->fts_accpath);
+                found[count].info = *entry->fts_statp;
+                if (!found[count].path) { failure = @"not enough memory to verify the guest"; break; }
+                [names addObject:relative];
+                count++;
                 break;
             }
             case FTS_SL: case FTS_SLNONE:
@@ -155,8 +172,45 @@ NSDictionary *ZagGuestBundleInventory(NSString *root, NSString **reason) {
         }
     }
     fts_close(fts);
-    free(buffer);
     free(paths[0]);
+
+    NSMutableDictionary<NSString *, NSString *> *files = [NSMutableDictionary dictionaryWithCapacity:count];
+    if (!failure && count > 0) {
+        __strong NSString **hashes = (__strong NSString **)calloc(count, sizeof(NSString *));
+        __strong NSString **errors = (__strong NSString **)calloc(count, sizeof(NSString *));
+        if (!hashes || !errors) {
+            failure = @"not enough memory to verify the guest";
+        } else {
+            __block _Atomic unsigned long long total = 0;
+            __block _Atomic size_t next = 0;
+            __block _Atomic bool stop = false;
+            NSUInteger workers = MIN(ZagSealWorkers, MAX((NSUInteger)1, NSProcessInfo.processInfo.activeProcessorCount));
+            if (count < workers) workers = count;
+            dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t worker) {
+                unsigned char *buffer = malloc(ZagHashChunk);
+                if (!buffer) { atomic_store(&stop, true); return; }
+                while (!atomic_load(&stop)) {
+                    size_t index = atomic_fetch_add(&next, 1);
+                    if (index >= count) break;
+                    NSString *why = nil;
+                    NSString *hash = ZagHashFile(found[index].path, &found[index].info, &total, buffer, &why);
+                    if (hash) hashes[index] = hash;
+                    else { errors[index] = why ?: @"could not be read"; atomic_store(&stop, true); }
+                }
+                free(buffer);
+            });
+            for (size_t i = 0; i < count && !failure; i++) {
+                if (errors[i]) failure = [NSString stringWithFormat:@"%@ %@", names[i], errors[i]];
+                else if (hashes[i]) files[names[i]] = hashes[i];
+                else failure = atomic_load(&stop) ? @"the guest bundle could not be verified completely" : @"not enough memory to verify the guest";
+            }
+            for (size_t i = 0; i < count; i++) { hashes[i] = nil; errors[i] = nil; }
+        }
+        free(hashes);
+        free(errors);
+    }
+    for (size_t i = 0; i < count; i++) free(found[i].path);
+    free(found);
     if (failure) { if (reason) *reason = failure; return nil; }
     [directories sortUsingSelector:@selector(compare:)];
     return @{ @"files": files, @"directories": directories, @"digest": ZagGuestBundleDigest(files, directories) };
