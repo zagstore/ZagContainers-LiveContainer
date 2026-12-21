@@ -20,6 +20,10 @@
 @property(nonatomic, weak) UIVisualEffectView *zagChromeMaterial;
 @property(nonatomic, weak) UIView *zagChromeCapsule;
 @property(nonatomic) bool isAppTerminationRequested;
+@property(nonatomic) UIView *zagPill;
+@property(nonatomic) UIView *zagSnapHint;
+@property(nonatomic) NSInteger zagSnapPreset;
+@property(nonatomic) CGRect zagPreKeyboardFrame;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -109,13 +113,9 @@
         UIButton *close = [self zagWindowButtonWithImage:[self zagChromeImage:@"xmark"] tint:UIColor.labelColor
                                                selector:@selector(zagCloseWindow) label:@"Close"];
         // Build 84: window options (size, snapping, scale) one tap away.
-        UIButton *options = [self zagWindowButtonWithImage:[self zagChromeImage:@"ellipsis"] tint:UIColor.labelColor
-                                                 selector:nil label:@"Window Options"];
-        __weak typeof(self) weakOptions = self;
-        options.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
-            completion(weakOptions ? [weakOptions zagWindowMenu].children : @[]);
-        }]]];
-        options.showsMenuAsPrimaryAction = YES;
+        // Build 85: Options opens the layout, scale and switch panel.
+        UIButton *options = [self zagWindowButtonWithImage:[self zagChromeImage:@"slider.horizontal.3"] tint:UIColor.labelColor
+                                                 selector:@selector(zagShowOptions) label:@"Window Options"];
         UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[options, minimize, self.zagMaximizeControl, close]];
         controls.axis = UILayoutConstraintAxisHorizontal;
         controls.distribution = UIStackViewDistributionFillEqually;
@@ -124,6 +124,11 @@
         CGFloat capsuleWidth = 44 * controls.arrangedSubviews.count;
         UIView *capsule = [self zagGlassCapsuleWithContent:controls width:capsuleWidth];
         barButtonItems = @[[[UIBarButtonItem alloc] initWithCustomView:capsule]];
+        // Build 85: the app and profile chip, separate from the guest's own bar.
+        if (@available(iOS 16.0, *)) {
+            self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:[ZagWindowChrome titleViewFor:self]];
+            self.navigationItem.titleView = [UIView new];
+        }
     }
     if(!LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
@@ -284,17 +289,8 @@
 // Phones: top and bottom halves. Wide layouts: left and right halves. A drag
 // that ends with the title bar within 24 pt of an edge snaps to that half.
 - (void)zagSnapAfterDrag {
-    CGRect safe = [self zagAvailableFrame];
-    CGRect frame = self.view.frame;
-    const CGFloat margin = 24;
-    NSInteger preset = -1;
-    if (CGRectGetWidth(safe) >= 650) {
-        if (CGRectGetMinX(frame) <= CGRectGetMinX(safe) + margin) preset = 2;
-        else if (CGRectGetMaxX(frame) >= CGRectGetMaxX(safe) - margin) preset = 3;
-    } else {
-        if (CGRectGetMinY(frame) <= CGRectGetMinY(safe) + margin) preset = 2;
-        else if (CGRectGetMaxY(frame) >= CGRectGetMaxY(safe) - margin) preset = 3;
-    }
+    NSInteger preset = [self zagSnapCandidate];
+    [self zagUpdateSnapHint:UIGestureRecognizerStateEnded];
     if (preset >= 0) {
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
@@ -406,6 +402,7 @@
         moveGesture.cancelsTouchesInView = NO;
     }
     [self.navigationBar addGestureRecognizer:moveGesture];
+    if (LCSharedUtils.isIntegratedZagStore) [self zagInstallBuild85Chrome];
 
     // Resize handle (idea stolen from Notes debugging window)
     UIPanGestureRecognizer *resizeGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(resizeWindow:)];
@@ -507,6 +504,137 @@
     }];
 }
 
+#pragma mark Build 85 window controls
+
+- (void)zagInstallBuild85Chrome {
+    if (@available(iOS 16.0, *)) {
+        // Grabber: shows the bar can be dragged.
+        UIView *grabber = [UIView new];
+        grabber.backgroundColor = [UIColor.labelColor colorWithAlphaComponent:0.28];
+        grabber.layer.cornerRadius = 2.5;
+        grabber.userInteractionEnabled = NO;
+        grabber.isAccessibilityElement = NO;
+        grabber.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.navigationBar addSubview:grabber];
+        [NSLayoutConstraint activateConstraints:@[
+            [grabber.centerXAnchor constraintEqualToAnchor:self.navigationBar.centerXAnchor],
+            [grabber.topAnchor constraintEqualToAnchor:self.navigationBar.topAnchor constant:4],
+            [grabber.widthAnchor constraintEqualToConstant:36],
+            [grabber.heightAnchor constraintEqualToConstant:5]]];
+        // Full screen: the bar collapses to one pill that never hides.
+        UIView *pill = [ZagWindowChrome pillFor:self];
+        pill.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:pill];
+        [NSLayoutConstraint activateConstraints:@[
+            [pill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [pill.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:6],
+            [pill.heightAnchor constraintEqualToConstant:44],
+            [pill.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-120]]];
+        self.zagPill = pill;
+        self.zagSnapPreset = -1;
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagKeyboardWillChange:)
+                                                   name:UIKeyboardWillChangeFrameNotification object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagKeyboardWillHide:)
+                                                   name:UIKeyboardWillHideNotification object:nil];
+        [self zagUpdateMaximizedChrome];
+    }
+}
+
+- (void)zagUpdateMaximizedChrome {
+    if (!LCSharedUtils.isIntegratedZagStore) return;
+    self.zagPill.hidden = !self.isMaximized;
+    if (self.zagPill) [self.view bringSubviewToFront:self.zagPill];
+    [self updateVerticalConstraints];
+}
+
+- (void)zagShowOptions {
+    if (@available(iOS 16.0, *)) [ZagWindowChrome showOptionsFor:self];
+}
+
+// The frame a preset gives in the current area (1 compact, 2 top/left,
+// 3 bottom/right, 4 reset); nil-rect for full screen.
+- (CGRect)zagFrameForPreset:(NSInteger)preset {
+    CGRect safe = [self zagAvailableFrame];
+    CGRect frame = safe;
+    if (preset == 1) {
+        frame.size.width *= 0.85; frame.size.height *= 0.65;
+        frame.origin.x = CGRectGetMidX(safe) - frame.size.width / 2;
+        frame.origin.y = CGRectGetMidY(safe) - frame.size.height / 2;
+    } else if (preset == 2 || preset == 3) {
+        if (safe.size.width >= 650) {
+            frame.size.width /= 2;
+            if (preset == 3) frame.origin.x += frame.size.width;
+        } else {
+            frame.size.height /= 2;
+            if (preset == 3) frame.origin.y += frame.size.height;
+        }
+    } else if (preset == 4) {
+        frame = [self zagInitialWindowFrame];
+    }
+    return frame;
+}
+
+- (NSInteger)zagSnapCandidate {
+    CGRect safe = [self zagAvailableFrame];
+    CGRect frame = self.view.frame;
+    const CGFloat margin = 24;
+    if (CGRectGetWidth(safe) >= 650) {
+        if (CGRectGetMinX(frame) <= CGRectGetMinX(safe) + margin) return 2;
+        if (CGRectGetMaxX(frame) >= CGRectGetMaxX(safe) - margin) return 3;
+    } else {
+        if (CGRectGetMinY(frame) <= CGRectGetMinY(safe) + margin) return 2;
+        if (CGRectGetMaxY(frame) >= CGRectGetMaxY(safe) - margin) return 3;
+    }
+    return -1;
+}
+
+// While dragging: show where the window will snap, before release.
+- (void)zagUpdateSnapHint:(UIGestureRecognizerState)state {
+    if (@available(iOS 16.0, *)) {
+        NSInteger preset = (state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged) ? [self zagSnapCandidate] : -1;
+        if (preset == self.zagSnapPreset) return;
+        self.zagSnapPreset = preset;
+        [self.zagSnapHint removeFromSuperview];
+        self.zagSnapHint = nil;
+        if (preset < 0 || !self.view.superview) return;
+        BOOL wide = [self zagAvailableFrame].size.width >= 650;
+        NSString *text = wide ? (preset == 2 ? @"Release to fill the left side" : @"Release to fill the right side")
+                              : (preset == 2 ? @"Release to fill the top half" : @"Release to fill the bottom half");
+        UIView *hint = [ZagWindowChrome snapHintWithText:text];
+        hint.frame = CGRectInset([self zagFrameForPreset:preset], 4, 4);
+        hint.userInteractionEnabled = NO;
+        [self.view.superview insertSubview:hint belowSubview:self.view];
+        self.zagSnapHint = hint;
+        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    }
+}
+
+// Keyboard: a floating window moves up so its lower part stays visible, and
+// returns when the keyboard hides. Full screen is left to the guest.
+- (void)zagKeyboardWillChange:(NSNotification *)note {
+    if (self.isMaximized || self.view.hidden || !self.view.window || self.isAppTerminationRequested) return;
+    CGRect keyboard = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect local = [self.view.superview convertRect:keyboard fromView:nil];
+    CGRect frame = self.view.frame;
+    CGFloat overlap = CGRectGetMaxY(frame) - CGRectGetMinY(local);
+    if (CGRectGetMinY(local) >= CGRectGetMaxY(self.view.superview.bounds) - 1 || overlap <= 0) return;
+    if (CGRectIsEmpty(self.zagPreKeyboardFrame)) self.zagPreKeyboardFrame = frame;
+    CGRect safe = [self zagAvailableFrame];
+    CGRect moved = frame;
+    moved.origin.y = MAX(CGRectGetMinY(safe), frame.origin.y - overlap - 8);
+    moved.size.height = MIN(frame.size.height, CGRectGetMinY(local) - 8 - moved.origin.y);
+    if (moved.size.height < 160) return;
+    [UIView animateWithDuration:0.25 animations:^{ self.view.frame = moved; [self.view layoutIfNeeded]; }];
+}
+
+- (void)zagKeyboardWillHide:(NSNotification *)note {
+    if (CGRectIsEmpty(self.zagPreKeyboardFrame)) return;
+    CGRect restore = [self zagClampedFrame:self.zagPreKeyboardFrame];
+    self.zagPreKeyboardFrame = CGRectZero;
+    if (self.isMaximized || self.isAppTerminationRequested) return;
+    [UIView animateWithDuration:0.25 animations:^{ self.view.frame = restore; [self.view layoutIfNeeded]; }];
+}
+
 - (void)zagCloseWindow {
     [self.appSceneVC zagClose];
 }
@@ -518,24 +646,10 @@
         if (!self.isMaximized) [self zagToggleMaximized];
         return;
     }
-    CGRect frame = safe;
-    if (preset == 1) {
-        frame.size.width *= 0.85; frame.size.height *= 0.65;
-        frame.origin.x = CGRectGetMidX(safe) - frame.size.width / 2;
-        frame.origin.y = CGRectGetMidY(safe) - frame.size.height / 2;
-    } else if (preset == 2 || preset == 3) {
-        // Landscape/tablet: left and right; narrow phone: top and bottom.
-        if (safe.size.width >= 650) {
-            frame.size.width /= 2;
-            if (preset == 3) frame.origin.x += frame.size.width;
-        } else {
-            frame.size.height /= 2;
-            if (preset == 3) frame.origin.y += frame.size.height;
-        }
-    } else {
-        frame = [self zagInitialWindowFrame];
-    }
+    // Landscape/tablet: left and right; narrow phone: top and bottom.
+    CGRect frame = [self zagFrameForPreset:(preset >= 1 && preset <= 3) ? preset : 4];
     self.isMaximized = NO;
+    [self zagUpdateMaximizedChrome];
     self.view.frame = [self zagClampedFrame:frame];
     self.view.layer.borderWidth = 1;
     self.resizeHandle.alpha = 1;
@@ -663,6 +777,7 @@
         [self.view layoutIfNeeded];
     }];
     if (!expanding) [self updateOriginalFrame];
+    [self zagUpdateMaximizedChrome];
     [self.zagMaximizeControl setImage:[self zagChromeImage:(expanding ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] forState:UIControlStateNormal];
     self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(expanding ? @"Restore Window" : @"Full Screen", nil);
     [self zagSaveGeometry];
@@ -759,6 +874,16 @@
         
         if(skipTerminationScreen) {
             [MultitaskRelaunchManager scheduleRelaunchIfNeededWithBundleId:self.appSceneVC.bundleId dataUUID:self.dataUUID isManualTermination:isManual];
+        }
+    } else if (LCSharedUtils.isIntegratedZagStore) {
+        // Build 85: say what happened and offer to reopen through Containers.
+        if (@available(iOS 16.0, *)) {
+            UIView *recovery = [ZagWindowChrome recoveryViewFor:self name:self.navigationItem.title ?: (vc.bundleId ?: @"")];
+            recovery.frame = self.view.bounds;
+            recovery.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [self.view addSubview:recovery];
+            self.zagPill.hidden = YES;
+            if (self.isMaximized) { self.navigationBar.hidden = NO; self.navigationBar.alpha = 1; }
         }
     } else {
         UILabel *label = [[UILabel alloc] initWithFrame:self.view.bounds];
@@ -947,6 +1072,7 @@
         frame.origin.x += point.x;
         frame.origin.y += point.y;
         self.view.frame = [self zagClampedFrame:frame];
+        [self zagUpdateSnapHint:sender.state];
         if (sender.state == UIGestureRecognizerStateEnded) [self zagSnapAfterDrag];
     } else {
         self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
@@ -978,7 +1104,8 @@
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
-        BOOL hideWindowBar = !LCSharedUtils.isIntegratedZagStore && MultitaskDockManager.shared.isCollapsed && self.isMaximized;
+        BOOL hideWindowBar = LCSharedUtils.isIntegratedZagStore ? self.isMaximized
+            : (MultitaskDockManager.shared.isCollapsed && self.isMaximized);
         CGFloat navBarHeight = hideWindowBar ? 0 : 44;
         self.navigationBar.alpha = hideWindowBar ? 0 : 1;
         self.navigationBar.hidden = hideWindowBar;

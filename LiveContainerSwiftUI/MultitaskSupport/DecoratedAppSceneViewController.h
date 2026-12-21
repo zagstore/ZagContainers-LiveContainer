@@ -19,6 +19,10 @@ API_AVAILABLE(ios(16.0))
 - (void)minimizeWindowPiP;
 - (void)unminimizeWindowPiP;
 - (void)updateVerticalConstraints;
+// Build 85 window controls (integrated Zag Store).
+- (void)zagApplyWindowPreset:(NSInteger)preset;
+- (void)zagSetScale:(CGFloat)scale;
+- (void)zagShowOptions;
 @property(nonatomic, copy) void (^pidAvailableHandler)(NSNumber *pid, NSError *error);
 @end
 

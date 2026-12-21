@@ -212,6 +212,8 @@ class AppInfoProvider {
     
     // Calculate adaptive dock width (auto-adjust when exceeding safe area)
     public var dockWidth: CGFloat {
+        // Build 85: the Zag rail, or its edge tab when collapsed.
+        if isIntegratedHost { return isCollapsed ? ZagDockMetrics.tabWidth : ZagDockMetrics.railWidth }
         guard !apps.isEmpty else { return originalDockWidth }
         
         let totalVerticalMargin = Constants.adaptiveWidthVerticalMargin * 2
@@ -410,6 +412,9 @@ class AppInfoProvider {
     // MARK: - Frame Calculation Helpers
 
     private func calculateTargetDockHeight(forWidth width: CGFloat) -> CGFloat {
+        if isIntegratedHost {
+            return isCollapsed ? ZagDockMetrics.tabHeight : ZagDockMetrics.railHeight(count: apps.count)
+        }
         if isCollapsed {
             let collapsedHeight = collapsedDockHeight(for: width)
             return max(Constants.minCollapsedHeight, collapsedHeight)
@@ -895,8 +900,7 @@ public struct MultitaskDockSwiftView: View {
         return max(basePadding, basePadding + extraPadding)
     }
     
-    public var body: some View {
-        GeometryReader { g in
+    private var legacyDock: some View {
             VStack(spacing: 8) {
                 if dockManager.isCollapsed {
                     CollapsedDockView(isHidden: dockManager.isDockHidden)
@@ -938,6 +942,13 @@ public struct MultitaskDockSwiftView: View {
                             )
                     )
                 }
+            }
+    }
+
+    public var body: some View {
+        GeometryReader { g in
+            Group {
+                if dockManager.isIntegratedHost { ZagDockRailHost(dock: dockManager) } else { legacyDock }
             }
             .scaleEffect(dockManager.isVisible ? 1.0 : 0.8)
             .opacity(dockManager.isDockHidden ? (hideCollapsedDock && dockManager.isCollapsed ? 0.01 : 0.4) : 1.0)
