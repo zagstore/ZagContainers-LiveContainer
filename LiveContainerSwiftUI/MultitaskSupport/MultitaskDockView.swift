@@ -474,6 +474,13 @@ class AppInfoProvider {
         addRunningAppWithInfo(appInfo, appUUID: appUUID, view: view)
     }
     
+    /// A guest session ended without a user close (iOS ended the process).
+    @objc public func zagSessionEndedUnexpectedly(_ name: String) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { ZagRuntimeMemoryPressure.shared.sessionEndedUnexpectedly(name) }
+        }
+    }
+
     @objc public func zagSessionChanged() {
         let snapshot = apps
         apps = snapshot
@@ -483,6 +490,8 @@ class AppInfoProvider {
         
         DispatchQueue.main.async {
             self.apps.removeAll { $0.appUUID == appUUID }
+            let remaining = self.apps.count
+            MainActor.assumeIsolated { ZagRuntimeMemoryPressure.shared.sessionsChanged(running: remaining) }
             
             if self.apps.isEmpty {
                 self.hideDock()
@@ -760,6 +769,7 @@ class AppInfoProvider {
         
         DispatchQueue.main.async {
             self.apps.append(appModel)
+            MainActor.assumeIsolated { ZagRuntimeMemoryPressure.shared.sessionStarted() }
             
             if self.apps.count == 1 {
                 self.showDock()

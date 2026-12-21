@@ -96,6 +96,9 @@ NSNumber *LCGetDefaultClassicMode(NSURL *appURL);
 /// The newest LiveProcess stage name, or nil if it has recorded none.
 + (nullable NSString *)lastLiveProcessStage;
 + (BOOL)guestLaunchCompleted;
+/// Bytes `os_proc_available_memory()` reported inside LiveProcess `pid`
+/// before guest code ran (its first "memory" checkpoint), or -1 if none.
++ (long long)initialAvailableMemoryForPID:(pid_t)pid;
 /// Records the final outcome once and saves the report. An "incomplete" or
 /// "presented" outcome can still be replaced by a later result.
 + (void)finishWithOutcome:(NSString *)outcome;

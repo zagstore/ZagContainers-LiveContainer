@@ -6,6 +6,7 @@
 //
 
 #import <dlfcn.h>
+#import <os/proc.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import "../LiveContainer/utils.h"
@@ -240,6 +241,11 @@ int LiveProcessMain(int argc, char *argv[]) {
 
     
     LCRuntimeCheckpoint(@"bookmarks-opened", [NSString stringWithFormat:@"%lu", (unsigned long)bookmarkedUrls.count]);
+    // Build 84: the memory iOS allows this process, measured before any guest
+    // code runs. The host reads only this first record for the pid; anything a
+    // guest appends later is ignored (Memory Management, launch diagnostics).
+    LCRuntimeCheckpoint(@"memory", [NSString stringWithFormat:@"available=%llu",
+                                    (unsigned long long)os_proc_available_memory()]);
     return LiveContainerMain(argc, argv);
 }
 

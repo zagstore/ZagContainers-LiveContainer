@@ -585,6 +585,34 @@ static BOOL lcLaboratoryPresentation = NO;
     @synchronized(self) { if ([self isCurrentAttempt:attempt]) [self setLiveProcessPID:pid]; }
 }
 
++ (long long)initialAvailableMemoryForPID:(pid_t)pid {
+    if (pid <= 0) return -1;
+    NSURL *url = [LCRuntimeCheckpointDirectory() URLByAppendingPathComponent:[NSString stringWithFormat:@"lp-%d.log", pid]];
+    if (!url) return -1;
+    int fd = open(url.path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    // The record is written before guest code runs, among the first few
+    // checkpoints: read only the beginning and take the FIRST matching line.
+    char buffer[8192];
+    ssize_t count = read(fd, buffer, sizeof(buffer) - 1);
+    close(fd);
+    if (count <= 0) return -1;
+    buffer[count] = 0;
+    NSString *text = [[NSString alloc] initWithBytes:buffer length:(NSUInteger)count encoding:NSUTF8StringEncoding];
+    NSString *prefix = [NSString stringWithFormat:@"\t%d\tmemory\tavailable=", pid];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        NSRange found = [line rangeOfString:prefix];
+        if (found.location == NSNotFound) continue;
+        NSString *digits = [line substringFromIndex:NSMaxRange(found)];
+        if (digits.length == 0 || digits.length > 20 ||
+            [digits rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) return -1;
+        return digits.longLongValue;
+    }
+    return -1;
+}
+
 // LiveProcess's own checkpoint lines for this attempt's pid, bounded.
 + (NSArray<NSString *> *)liveProcessLines {
     pid_t pid;

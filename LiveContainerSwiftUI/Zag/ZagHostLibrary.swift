@@ -518,6 +518,8 @@ enum ZagGuestSwitch {
 
     static func canAdmitAnother(bundle: String, profile: String?, guests: [Running]) -> Bool {
         if guests.isEmpty { return true }
+        // Build 84: no further concurrent session right after critical memory pressure.
+        if ZagRuntimeMemoryPressure.refusesAdditionalSessionNow { return false }
         guard concurrentMode, guests.count == 1, let profile,
               !bundle.isEmpty, UUID(uuidString: profile) != nil,
               guests[0].bundle != bundle, guests[0].dataFolder != profile,
@@ -667,7 +669,9 @@ enum ZagGuestSwitch {
 		case .closeFirst(let names):
 			let closing = names.joined(separator: ", ")
 			ask(Request(title: ZagRuntimeTextBridge.text("Close {0} and open {1}?", closing, name),
-						detail: concurrentMode
+						detail: concurrentMode && ZagRuntimeMemoryPressure.refusesAdditionalSessionNow
+                            ? ZagRuntimeTextBridge.text("iOS reported low memory, so another app can’t open alongside the running one right now. Closing keeps profile data.")
+                            : concurrentMode
                             ? ZagRuntimeTextBridge.text("The session limit has been reached or the selected app cannot run alongside these sessions. Closing keeps profile data.")
                             : ZagRuntimeTextBridge.text("Only one app runs at a time. {0} closes first. The data in every profile is kept.", closing),
 						proceed: { run(closing: true) }))
@@ -772,6 +776,13 @@ private enum ZagRuntimeInstalledEntitlements {
         return result
     }
 
+}
+
+/// Build 84: the same Mach-O entitlement reader for Memory Management.
+enum ZagRuntimeInstalledEntitlementsReader {
+    static func entitlements(at executable: URL) throws -> [String: Any] {
+        try ZagRuntimeInstalledEntitlements.entitlements(at: executable)
+    }
 }
  
 private enum ZagInstalledContainerCapability {

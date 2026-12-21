@@ -594,6 +594,9 @@
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
     BOOL skipTerminationScreen = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
+    if (LCSharedUtils.isIntegratedZagStore && !isManual) {
+        [MultitaskDockManager.shared zagSessionEndedUnexpectedly:self.navigationItem.title ?: (vc.bundleId ?: @"")];
+    }
     if (LCSharedUtils.isIntegratedZagStore) [MultitaskDockManager.shared removeRunningApp:self.dataUUID];
     if(isManual || skipTerminationScreen) {
         
