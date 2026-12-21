@@ -381,7 +381,7 @@ struct ZagWorkspaceView: View {
 				let apps = filteredApps
 				if apps.isEmpty {
 					Text(snapshot.searching ? ZagRuntimeTextBridge.text("No matching apps")
-						 : filter == "favorites" ? ZagRuntimeTextBridge.text("Add favourites from an app’s menu or its page.")
+						 : filter == "favorites" ? ZagRuntimeTextBridge.text("Add favorites from an app’s menu or its page.")
 						 : ZagRuntimeTextBridge.text("Apps you open appear here for two weeks."))
 						.font(.subheadline).foregroundStyle(.secondary)
 						.frame(maxWidth: .infinity, alignment: .leading)
