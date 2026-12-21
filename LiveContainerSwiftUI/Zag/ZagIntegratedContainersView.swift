@@ -134,6 +134,10 @@ public struct ZagContainerPagePresentation {
     public let restore: Binding<Bool>
     /// Build 84: the Store's code-signature reader (signer certificate DER).
     public let signer: ((URL) -> Data?)?
+    /// Build 85: install several catalog items one after another (Update All,
+    /// Re-sign All). Each still goes through the Store's review and the
+    /// runtime's confirmation; nothing is installed unattended.
+    public var installQueue: (([String]) -> Void)? = nil
     public init(search: Binding<String>, about: Binding<Bool>,
                 row: @escaping (ZagContainerRowPresentation) -> AnyView,
                 header: @escaping (ZagContainerSectionPresentation) -> AnyView,
@@ -141,10 +145,12 @@ public struct ZagContainerPagePresentation {
                 list: @escaping (AnyView, Bool) -> AnyView,
                 catalog: [ZagContainerCatalogItem] = [],
                 restore: Binding<Bool> = .constant(false),
-                signer: ((URL) -> Data?)? = nil) {
+                signer: ((URL) -> Data?)? = nil,
+                installQueue: (([String]) -> Void)? = nil) {
         self.search = search; self.about = about; self.row = row
         self.header = header; self.pill = pill; self.list = list
         self.catalog = catalog; self.restore = restore; self.signer = signer
+        self.installQueue = installQueue
     }
 }
 

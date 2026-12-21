@@ -100,6 +100,9 @@ struct ZagContainersView: View {
     /// Build 84: a backup chosen from the plus menu, waiting for confirmation.
     struct RestoreCandidate { let url: URL; let model: LCAppModel; let profile: String; let created: Date }
     @State private var confirmCloseAll = false
+    @State private var showOverview = false
+    @ObservedObject private var pressure = ZagRuntimeMemoryPressure.shared
+    @State private var sessionTick = 0
     @State private var restoreCandidate: RestoreCandidate?
     private var restoreRequest: Binding<Bool> { presentation?.restore ?? .constant(false) }
 
@@ -111,6 +114,7 @@ struct ZagContainersView: View {
         .background(dockObserver)
         .tint(presentation == nil ? Color.blue : Color.primary)
         .sheet(isPresented: $showGuide) { ZagStoreGuide() }
+        .sheet(isPresented: $showOverview) { if #available(iOS 16.0, *) { overviewSheet } }
         .sheet(isPresented: presentation?.about ?? $showAbout) { ZagHostAbout { recoverNow(report: true) } }
         .overlay {
             if let busy {
@@ -177,7 +181,11 @@ struct ZagContainersView: View {
     @ViewBuilder
     private var pageContent: some View {
         if let presentation {
-            presentation.list(AnyView(pageList), canRunGuests && busy == nil && switchRequest == nil)
+            if #available(iOS 16.0, *) {
+                presentation.list(AnyView(workspace(presentation)), canRunGuests && busy == nil && switchRequest == nil)
+            } else {
+                presentation.list(AnyView(pageList), canRunGuests && busy == nil && switchRequest == nil)
+            }
         } else {
             pageList
                 .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: Text(ZagRuntimeTextBridge.text("Search Apps")))
@@ -354,6 +362,161 @@ struct ZagContainersView: View {
                     || item.bundleIdentifier.localizedCaseInsensitiveContains(query))
         }
         return result
+    }
+
+    // MARK: Build 85 workspace
+
+    @available(iOS 16.0, *)
+    private func workspace(_ presentation: ZagContainerPagePresentation) -> some View {
+        let _ = sessionTick
+        let _ = activeDockProfiles
+        return ScrollView {
+            ZagThemeReader {
+                VStack(spacing: 0) {
+                    ZagWorkspaceView(snapshot: workspaceSnapshot(presentation), actions: workspaceActions(presentation))
+                    unusedDataPane
+                }
+            }
+        }
+        .refreshable { await refresh() }
+        .background(ZagThemeReader { ZagWorkspaceGround() })
+        .navigationTitle(ZagRuntimeTextBridge.text("Containers"))
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            // Session states (starting, minimized) change without a dock event.
+            if !activeDockProfiles.isEmpty { sessionTick &+= 1 }
+        }
+    }
+
+    @available(iOS 16.0, *)
+    private func workspaceSnapshot(_ presentation: ZagContainerPagePresentation) -> ZagWorkspaceSnapshot {
+        let groups = sections(presentation)
+        let guests = shownGuests
+        let all = ZagHostLibrary.guests
+        let sessions = canRunGuests ? ZagWorkspaceRuntime.sessions() : []
+        let runningBundles = Set(sessions.map(\.appID))
+        var snapshot = ZagWorkspaceSnapshot()
+        var signed = 0, unsigned = 0, checked = presentation.signer != nil
+        for model in all where checked {
+            switch ZagGuestSigning.status(of: model, signer: presentation.signer) {
+            case .current: signed += 1
+            case .needsResigning: unsigned += 1
+            default: break
+            }
+        }
+        snapshot.apps = guests.map { model in
+            let path = model.appInfo.relativeBundlePath ?? ""
+            return ZagWorkspaceApp(
+                id: path, name: ZagGuestPreferences.displayName(model), profileCount: model.uiContainers.count,
+                size: sizes[path], favorite: favorites.contains(path), lastLaunched: model.appInfo.lastLaunched,
+                needsResigning: checked && ZagGuestSigning.status(of: model, signer: presentation.signer) == .needsResigning,
+                running: runningBundles.contains(path), icon: AnyView(ZagGuestIcon(model: model, side: 64)))
+        }
+        snapshot.sessions = sessions
+        snapshot.updates = groups.updates.map { model, item in
+            let path = model.appInfo.relativeBundlePath ?? ""
+            return ZagWorkspaceUpdate(id: item.id, appID: path, name: ZagGuestPreferences.displayName(model),
+                                      installed: model.appInfo.version() ?? "?", available: item.version,
+                                      backsUpProfiles: ZagGuestPreferences.backsUpBeforeUpdate(path) ? model.uiContainers.count : nil,
+                                      icon: AnyView(ZagGuestIcon(model: model, side: 64)))
+        }
+        snapshot.ready = groups.ready.map { ZagWorkspaceReady(id: $0.id, name: $0.name, version: $0.version, icon: $0.icon) }
+        snapshot.installedCount = all.count
+        snapshot.profileCount = all.reduce(0) { $0 + $1.uiContainers.count }
+        snapshot.sessionLimit = concurrentMode ? 2 : 1
+        snapshot.experimental = concurrentMode
+        snapshot.signedCount = checked ? signed : nil
+        snapshot.needsResigningCount = unsigned
+        snapshot.canRun = canRunGuests
+        snapshot.unavailableReason = canRunGuests ? nil : ZagRuntimeTextBridge.text(ZagRuntimeSharedStorage.supportsDevelopmentContainers()
+            ? "Containers are turned off in Settings."
+            : "Containers are unavailable with this signing configuration. Ordinary app signing remains available.")
+        snapshot.lowMemory = pressure.refusesAdditionalSession
+        snapshot.enabled = busy == nil && switchRequest == nil
+        snapshot.searching = !effectiveSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return snapshot
+    }
+
+    /// Catalog items that re-sign guests whose signature is not this Store's.
+    @available(iOS 16.0, *)
+    private func resignItems(_ presentation: ZagContainerPagePresentation) -> [ZagContainerCatalogItem] {
+        guard presentation.signer != nil else { return [] }
+        return ZagHostLibrary.guests.compactMap { model in
+            guard ZagGuestSigning.status(of: model, signer: presentation.signer) == .needsResigning else { return nil }
+            return presentation.catalog.first { $0.bundleIdentifier == model.appInfo.bundleIdentifier() }
+        }
+    }
+
+    @available(iOS 16.0, *)
+    private func workspaceActions(_ presentation: ZagContainerPagePresentation) -> ZagWorkspaceActions {
+        let model: (String) -> LCAppModel? = { id in ZagHostLibrary.guests.first { $0.appInfo.relativeBundlePath == id } }
+        var actions = ZagWorkspaceActions()
+        actions.open = { id in
+            guard let model = model(id) else { return }
+            Task { await openGuest(model, profile: activeProfile(model) ?? model.uiDefaultDataFolder, link: nil) }
+        }
+        actions.manage = { id in focusedGuest = id }
+        actions.toggleFavorite = { id in if let model = model(id) { toggleFavorite(model) } }
+        actions.bringToFront = { ZagWorkspaceRuntime.bringToFront($0) }
+        actions.closeAll = { confirmCloseAll = true }
+        actions.showOverview = { showOverview = true }
+        actions.update = { id in presentation.catalog.first { $0.id == id }?.install() }
+        let updates = sections(presentation).updates.map(\.1.id)
+        if updates.count > 1, let queue = presentation.installQueue { actions.updateAll = { queue(updates) } }
+        let resign = resignItems(presentation).map(\.id)
+        if !resign.isEmpty, let queue = presentation.installQueue { actions.resignAll = { queue(resign) } }
+        actions.install = { id in presentation.catalog.first { $0.id == id }?.install() }
+        actions.importIPA = onImportIPA
+        actions.showAbout = { presentation.about.wrappedValue = true }
+        actions.refreshSizes = { Task { await refresh() } }
+        return actions
+    }
+
+    @available(iOS 16.0, *)
+    private var overviewSheet: some View {
+        ZagThemeReader {
+            ZagRunningOverview(
+                sessions: ZagWorkspaceRuntime.sessions(), sessionLimit: concurrentMode ? 2 : 1, experimental: concurrentMode,
+                lowMemorySince: pressure.refusesAdditionalSession ? pressure.lastEvent.map { Date().timeIntervalSince($0) } : nil,
+                actions: ZagRunningActions(
+                    bringToFront: { id in showOverview = false; ZagWorkspaceRuntime.bringToFront(id) },
+                    minimize: { ZagWorkspaceRuntime.minimize($0); sessionTick &+= 1 },
+                    close: { ZagWorkspaceRuntime.close($0); sessionTick &+= 1 },
+                    closeAll: { showOverview = false; confirmCloseAll = true },
+                    done: { showOverview = false }))
+            .id(sessionTick)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in sessionTick &+= 1 }
+    }
+
+    @available(iOS 16.0, *)
+    @ViewBuilder
+    private var unusedDataPane: some View {
+        if !orphans.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                ZagSectionTitle(title: ZagRuntimeTextBridge.text("Unused Data"),
+                                subtitle: ZagRuntimeTextBridge.text("Data folders that no installed app uses."))
+                VStack(spacing: 0) {
+                    ForEach(orphans) { orphan in
+                        HStack {
+                            Text(String(orphan.id.prefix(8)) + "…").font(.body.monospaced())
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: orphan.size, countStyle: .file)).foregroundStyle(.secondary)
+                            Button(role: .destructive) { deleteOrphan(orphan) } label: {
+                                Image(systemName: "trash").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel(Text(ZagRuntimeTextBridge.text("Delete")))
+                        }
+                        .padding(.leading, 16).padding(.trailing, 4)
+                        .frame(minHeight: 52)
+                    }
+                }
+                .zagPane(radius: 22)
+                .padding(.horizontal, 16)
+            }
+            .padding(.bottom, 24)
+        }
     }
 
     @ViewBuilder
@@ -742,12 +905,19 @@ struct ZagContainersView: View {
 		guard let p = pending else { return }
 		pending = nil
 		try? FileManager.default.removeItem(at: p.file)
+		Self.announceInstallFinished()
 		if let target = p.reply?.answer(["result": "cancelled"]) { UIApplication.shared.open(target) }
+	}
+
+	/// Build 85: tells the Store's install queue (Update All, Re-sign All)
+	/// that this review ended, so it may offer the next app.
+	static func announceInstallFinished() {
+		NotificationCenter.default.post(name: Notification.Name("ZagContainers.installFinished"), object: nil)
 	}
 
 	private func install(_ p: Pending) async {
 		busy = "Installing…"
-		defer { busy = nil }
+		defer { busy = nil; Self.announceInstallFinished() }
 		do {
 			let model = try await ZagHostLibrary.install(package: p.file, approved: p.review)
 			await refresh()
