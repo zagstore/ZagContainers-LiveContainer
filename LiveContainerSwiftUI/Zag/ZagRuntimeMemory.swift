@@ -81,6 +81,20 @@ public final class ZagRuntimeMemoryPressure: ObservableObject {
     /// Sessions that ended without being closed by the user while pressure was raised.
     @Published public private(set) var terminatedUnderPressure: [String] = []
 
+    /// Build 85: timed pressure events for Memory Management (newest last,
+    /// at most 12, this launch of Zag Store only).
+    public struct Event: Identifiable, Sendable {
+        public enum Kind: Sendable { case warning, critical, closedByIOS }
+        public let id = UUID()
+        public let date: Date
+        public let kind: Kind
+        public let name: String?
+    }
+    @Published public private(set) var events: [Event] = []
+    private func log(_ kind: Event.Kind, _ name: String? = nil) {
+        events = Array((events + [Event(date: Date(), kind: kind, name: name)]).suffix(12))
+    }
+
     private var source: DispatchSourceMemoryPressure?
     private var warningObserver: NSObjectProtocol?
 
@@ -124,6 +138,7 @@ public final class ZagRuntimeMemoryPressure: ObservableObject {
     public func sessionEndedUnexpectedly(_ name: String) {
         guard raisedRecently else { return }
         terminatedUnderPressure = Array((terminatedUnderPressure + [name]).suffix(5))
+        log(.closedByIOS, name)
         LCLaunchDiagnostics.record("memory-pressure-termination", detail: name)
     }
 
@@ -153,15 +168,76 @@ public final class ZagRuntimeMemoryPressure: ObservableObject {
     }
 
     func record(_ new: Level) {
-        level = new
+        defer { level = new }
         if new == .critical {
             Self.critical.lock.lock()
             Self.critical.until = Date().addingTimeInterval(Self.criticalHold)
             Self.critical.lock.unlock()
         }
         if new >= .warning {
+            if level != new || lastEvent.map({ Date().timeIntervalSince($0) > 10 }) ?? true { log(new == .critical ? .critical : .warning) }
             lastEvent = Date()
             LCLaunchDiagnostics.record("memory-pressure", detail: new == .critical ? "critical" : "warning")
         }
+    }
+}
+
+/// Build 85: memory available to each guest when it started, as LiveProcess
+/// measured it before guest code ran, kept with whether the installed runtime
+/// was signed with Increased Memory Limit at the time. Only real readings;
+/// the newest 20 of each kind.
+public enum ZagMemoryStartLog {
+    public struct Entry: Codable, Sendable, Equatable {
+        public let bytes: Int64
+        public let increasedLimit: Bool
+        public let date: Date
+    }
+    static let key = "ZagStore.memory.guestStarts"
+    static let kept = 20
+
+    public static func entries(defaults: UserDefaults = .standard) -> [Entry] {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode([Entry].self, from: $0) } ?? []
+    }
+
+    public static func record(_ bytes: Int64, increasedLimit: Bool, at date: Date = Date(), defaults: UserDefaults = .standard) {
+        guard bytes > 0 else { return }
+        var all = entries(defaults: defaults) + [Entry(bytes: bytes, increasedLimit: increasedLimit, date: date)]
+        let with = all.filter(\.increasedLimit).suffix(kept), without = all.filter { !$0.increasedLimit }.suffix(kept)
+        all = (Array(with) + Array(without)).sorted { $0.date < $1.date }
+        if let data = try? JSONEncoder().encode(all) { defaults.set(data, forKey: key) }
+    }
+
+    /// Median and count of each kind; nil for a kind with no reading.
+    public static func summary(defaults: UserDefaults = .standard) -> (with: (Int64, Int)?, without: (Int64, Int)?) {
+        func median(_ values: [Int64]) -> (Int64, Int)? {
+            guard !values.isEmpty else { return nil }
+            let sorted = values.sorted(), mid = sorted.count / 2
+            return (sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid], sorted.count)
+        }
+        let all = entries(defaults: defaults)
+        return (median(all.filter(\.increasedLimit).map(\.bytes)), median(all.filter { !$0.increasedLimit }.map(\.bytes)))
+    }
+
+    @MainActor private static var runtimeSignedCache: Bool?
+    /// Whether the installed LiveProcess signature has Increased Memory Limit.
+    @MainActor static var runtimeHasIncreasedLimit: Bool {
+        if let cached = runtimeSignedCache { return cached }
+        let value = (ZagRuntimeMemory.installedRuntimeEntitlements()?[ZagRuntimeMemory.increasedMemoryLimitKey] as? Bool) == true
+        runtimeSignedCache = value
+        return value
+    }
+
+    /// Called after a guest launch returns: records the session's reading once
+    /// LiveProcess has published it (it may take a moment).
+    @MainActor static func recordLaunch(profile: String?) {
+        guard #available(iOS 16.0, *), let profile else { return }
+        func attempt(_ remaining: Int) {
+            guard let vc = AppSceneViewController.zagActiveControllers().first(where: { $0.dataUUID == profile }), vc.pid > 0 else { return }
+            let bytes = LCLaunchDiagnostics.initialAvailableMemory(forPID: vc.pid)
+            if bytes > 0 { record(bytes, increasedLimit: runtimeHasIncreasedLimit); return }
+            guard remaining > 0 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated { attempt(remaining - 1) } }
+        }
+        attempt(5)
     }
 }
