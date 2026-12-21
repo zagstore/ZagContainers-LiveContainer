@@ -157,7 +157,7 @@ struct ZagWorkspaceView: View {
 	private var hero: some View {
 		VStack(alignment: .leading, spacing: 14) {
 			Button(action: actions.showAbout) {
-				HStack(spacing: 12) {
+				ZagAdaptiveStack(spacing: 12) {
 					RoundedRectangle(cornerRadius: 12, style: .continuous)
 						.fill(LinearGradient(colors: [Color(red: 0.05, green: 0.37, blue: 1), Color(red: 0.42, green: 0.18, blue: 1), Color(red: 0.95, green: 0.16, blue: 0.89)],
 											 startPoint: .topLeading, endPoint: .bottomTrailing))
@@ -168,11 +168,14 @@ struct ZagWorkspaceView: View {
 						Text(ZagRuntimeTextBridge.text("Your Workspace")).font(.zagRounded(.title3)).foregroundStyle(.primary)
 						Text(ZagRuntimeTextBridge.text("Apps in Zag Store’s Containers runtime")).font(.subheadline).foregroundStyle(.secondary)
 					}
-					Spacer(minLength: 8)
-					Image(systemName: "chevron.right").font(.system(size: 14, weight: .bold)).foregroundStyle(.secondary)
-						.frame(width: 30, height: 30).background(Color.primary.opacity(0.06), in: Circle())
-						.accessibilityHidden(true)
+					if !typeSize.isAccessibilitySize {
+						Spacer(minLength: 8)
+						Image(systemName: "chevron.right").font(.system(size: 14, weight: .bold)).foregroundStyle(.secondary)
+							.frame(width: 30, height: 30).background(Color.primary.opacity(0.06), in: Circle())
+							.accessibilityHidden(true)
+					}
 				}
+				.frame(maxWidth: .infinity, alignment: .leading)
 				.contentShape(Rectangle())
 			}
 			.buttonStyle(.plain)
@@ -594,11 +597,17 @@ struct ZagSessionPreview: View {
 @available(iOS 16.0, *)
 struct ZagFlow: Layout {
 	var spacing: CGFloat = 6
+	/// Natural size, or the row's width when the item is wider (it wraps).
+	private static func size(_ view: LayoutSubview, _ width: CGFloat) -> CGSize {
+		let natural = view.sizeThatFits(.unspecified)
+		guard width.isFinite, natural.width > width else { return natural }
+		return view.sizeThatFits(ProposedViewSize(width: width, height: nil))
+	}
 	func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
 		let width = proposal.width ?? .infinity
 		var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
 		for view in subviews {
-			let size = view.sizeThatFits(.unspecified)
+			let size = Self.size(view, width)
 			if x > 0 && x + size.width > width { y += line + spacing; x = 0; line = 0 }
 			x += size.width + spacing
 			line = max(line, size.height)
@@ -609,7 +618,7 @@ struct ZagFlow: Layout {
 	func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
 		var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
 		for view in subviews {
-			let size = view.sizeThatFits(.unspecified)
+			let size = Self.size(view, bounds.width)
 			if x > bounds.minX && x + size.width > bounds.maxX { y += line + spacing; x = bounds.minX; line = 0 }
 			view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
 			x += size.width + spacing

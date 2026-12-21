@@ -113,17 +113,17 @@ struct ZagGuestHome: View {
 	}
 
 	private var hero: some View {
-		HStack(spacing: 16) {
+		ZagAdaptiveStack(spacing: 16) {
 			snapshot.icon
 				.frame(width: 96, height: 96)
 				.clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
 				.shadow(color: snapshot.tint.opacity(0.45), radius: 15, y: 14)
 				.accessibilityHidden(true)
 			VStack(alignment: .leading, spacing: 4) {
-				Text(snapshot.name).font(.zagRounded(.largeTitle, weight: .heavy)).lineLimit(2).minimumScaleFactor(0.7)
+				Text(snapshot.name).font(.zagRounded(.largeTitle, weight: .heavy)).lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.7)
 					.accessibilityAddTraits(.isHeader)
 				Text(ZagRuntimeTextBridge.text("Version {0}", snapshot.version) + " · " + snapshot.bundleIdentifier)
-					.font(.footnote).monospacedDigit().foregroundStyle(.secondary).lineLimit(2)
+					.font(.footnote).monospacedDigit().foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
 				signingChip.padding(.top, 4)
 			}
 		}
@@ -139,7 +139,7 @@ struct ZagGuestHome: View {
 	}
 
 	private var openRow: some View {
-		HStack(spacing: 10) {
+		ZagAdaptiveStack(spacing: 10) {
 			Button { if let p = snapshot.defaultProfile { actions.open(p.id) } } label: {
 				Label(ZagRuntimeTextBridge.text(snapshot.defaultProfile?.running == true ? "Resume" : "Open"), systemImage: "play.fill")
 			}
@@ -163,6 +163,7 @@ struct ZagGuestHome: View {
 					.frame(minHeight: 50)
 					.zagGlass(Capsule())
 				}
+				.tint(Color.primary)
 				.disabled(!snapshot.canRun || snapshot.busy)
 				.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Open Profile")))
 			}
@@ -170,7 +171,7 @@ struct ZagGuestHome: View {
 	}
 
 	private func updateBanner(_ version: String) -> some View {
-		HStack(spacing: 12) {
+		ZagAdaptiveStack(spacing: 12) {
 			VStack(alignment: .leading, spacing: 2) {
 				Text(ZagRuntimeTextBridge.text("Version {0} is ready", version)).font(.subheadline.weight(.semibold))
 				Text(snapshot.autoBackup
@@ -179,7 +180,7 @@ struct ZagGuestHome: View {
 					 : ZagRuntimeTextBridge.text("Profile data is kept"))
 					.font(.footnote).foregroundStyle(.secondary)
 			}
-			Spacer()
+			if !typeSize.isAccessibilitySize { Spacer() }
 			Button(ZagRuntimeTextBridge.text("Update"), action: actions.update)
 				.buttonStyle(ZagWorkspaceButtonStyle(kind: .tonal, compact: true))
 				.disabled(snapshot.busy || snapshot.dataLocked)
@@ -454,7 +455,7 @@ struct ZagGuestProfilesView: View {
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 12) {
-			HStack(spacing: 12) {
+			ZagAdaptiveStack(spacing: 12) {
 				snapshot.icon.frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 					.accessibilityHidden(true)
 				VStack(alignment: .leading, spacing: 2) {

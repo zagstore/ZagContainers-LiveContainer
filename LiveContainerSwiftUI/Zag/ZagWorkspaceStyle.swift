@@ -224,17 +224,37 @@ struct ZagChip: View {
 	var symbol: String? = nil
 	/// Tinted chips (status) use the colour for text and a light fill.
 	var tint: Color? = nil
+	@Environment(\.dynamicTypeSize) private var typeSize
 	var body: some View {
-		HStack(spacing: 6) {
+		// Accessibility sizes: the chip wraps its text instead of running off.
+		let large = typeSize.isAccessibilitySize
+		HStack(alignment: large ? .firstTextBaseline : .center, spacing: 6) {
 			if let dot { ZagDot(color: dot) }
 			if let symbol { Image(systemName: symbol).font(.caption.weight(.bold)) }
-			Text(text).lineLimit(1)
+			Text(text).lineLimit(large ? nil : 1).fixedSize(horizontal: false, vertical: large)
 		}
 		.font(.footnote.weight(.semibold))
 		.foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.primary))
 		.padding(.horizontal, 10)
+		.padding(.vertical, large ? 6 : 0)
 		.frame(minHeight: 28)
-		.background((tint ?? .primary).opacity(tint == nil ? 0.08 : 0.16), in: Capsule())
+		.background((tint ?? .primary).opacity(tint == nil ? 0.08 : 0.16), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+	}
+}
+
+/// A row that becomes a column at accessibility text sizes, so labels keep
+/// the full width instead of truncating.
+@available(iOS 16.0, *)
+struct ZagAdaptiveStack<Content: View>: View {
+	var spacing: CGFloat = 12
+	var alignment: VerticalAlignment = .center
+	@ViewBuilder let content: () -> Content
+	@Environment(\.dynamicTypeSize) private var typeSize
+	var body: some View {
+		let layout = typeSize.isAccessibilitySize
+			? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+			: AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
+		layout(content)
 	}
 }
 
