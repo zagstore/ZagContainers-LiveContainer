@@ -102,11 +102,32 @@ enum ZagGuestPreferences {
         defaults.set(all, forKey: windowsKey)
     }
 
+    // Build 85: when each profile was last opened, recorded at launch. Shown
+    // only when recorded; profiles opened before Build 85 have no date.
+    private static let openedKey = "ZagStore.containers.profileOpened"
+
+    static func recordOpened(profile: String, at date: Date = Date()) {
+        guard UUID(uuidString: profile) != nil else { return }
+        var all = defaults.dictionary(forKey: openedKey) ?? [:]
+        all[profile] = date.timeIntervalSince1970
+        if all.count > 512, let oldest = all.min(by: { ($0.value as? Double ?? 0) < ($1.value as? Double ?? 0) })?.key {
+            all.removeValue(forKey: oldest)
+        }
+        defaults.set(all, forKey: openedKey)
+    }
+
+    static func lastOpened(profile: String) -> Date? {
+        (defaults.dictionary(forKey: openedKey)?[profile] as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+
     /// Called when a profile is deleted, so nothing about it is kept.
     static func forgetProfile(_ profile: String) {
         var all = defaults.dictionary(forKey: windowsKey) ?? [:]
         all[profile] = nil
         defaults.set(all, forKey: windowsKey)
+        var opened = defaults.dictionary(forKey: openedKey) ?? [:]
+        opened[profile] = nil
+        defaults.set(opened, forKey: openedKey)
     }
 
     /// Called when a guest is removed.

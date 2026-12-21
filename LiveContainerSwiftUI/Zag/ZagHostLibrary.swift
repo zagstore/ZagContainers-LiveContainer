@@ -738,6 +738,9 @@ enum ZagGuestSwitch {
 					let started = Date()
 					try await launch()
 					ZagLaunchTiming.record(Date().timeIntervalSince(started), bundle: model.appInfo.relativeBundlePath ?? "")
+					if let folder = dataFolder ?? model.uiSelectedContainer?.folderName ?? model.uiDefaultDataFolder {
+						ZagGuestPreferences.recordOpened(profile: folder)
+					}
 				} catch {
 					failure(error.localizedDescription)
 				}

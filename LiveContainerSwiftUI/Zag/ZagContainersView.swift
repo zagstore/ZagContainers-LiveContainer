@@ -1062,8 +1062,19 @@ struct ZagGuestDetailView: View {
     @State private var automaticBackups: [URL] = []
     private var bundleFolder: String { model.appInfo.relativeBundlePath ?? "" }
     private var totalSize: Int64? { profileSizes.isEmpty ? nil : profileSizes.values.reduce(0, +) }
+    /// Build 85: the profiles page is this view in profiles mode.
+    var showsProfiles = false
+    @State private var pushProfiles = false
+    @State private var confirmKeep = false
+    @State private var stateTick = 0
+    @State private var backupProfiles: [String: String] = [:]
+    @AppStorage("ZagStore.containers.favorites") private var favoriteKeys = ""
 
 	var body: some View {
+		Group {
+		if #available(iOS 16.0, *), presentation != nil {
+			integratedHome
+		} else {
 		List {
 			Section {
 				HStack(spacing: 14) {
@@ -1130,8 +1141,10 @@ struct ZagGuestDetailView: View {
 				Text("Kept data is attached again when you reinstall this app from Zag Store. To update the app, install the new version from Zag Store: its data is kept.")
 			}
 		}
+		}
+		}
 		.tint(presentation == nil ? Color.blue : Color.primary)
-		.navigationTitle(ZagGuestPreferences.displayName(model))
+		.navigationTitle(presentation != nil ? (showsProfiles ? ZagRuntimeTextBridge.text("Profiles") : "") : ZagGuestPreferences.displayName(model))
 		.navigationBarTitleDisplayMode(.inline)
 		.overlay {
 			if let busy { ProgressView(busy).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) }
@@ -1140,6 +1153,7 @@ struct ZagGuestDetailView: View {
 			autoBackup = ZagGuestPreferences.backsUpBeforeUpdate(bundleFolder)
 			automaticBackups = ZagHostLibrary.automaticBackups(model)
 			await loadSizes()
+			await loadBackupProfiles()
 		}
 		.modifier(ZagClosureModifier { nameAlert($0) })
 		.fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: ZagDataArchive.fileExtension) ?? .data, .data]) { result in
@@ -1179,6 +1193,194 @@ struct ZagGuestDetailView: View {
 		} message: { Text(message?.text ?? "") }
 	}
 
+
+
+    // MARK: Build 85 app home and profiles (designs 02, 03)
+
+    @available(iOS 16.0, *)
+    private var integratedHome: some View {
+        let _ = stateTick
+        return ScrollView {
+            ZagThemeReader {
+                if showsProfiles {
+                    ZagGuestProfilesView(snapshot: guestSnapshot, actions: guestActions)
+                } else {
+                    ZagGuestHome(snapshot: guestSnapshot, actions: guestActions)
+                }
+            }
+        }
+        .background(ZagThemeReader { ZagWorkspaceGround(tint: ZagWorkspaceRuntime.tint(model)) })
+        .refreshable { await loadSizes() }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if showsProfiles {
+                    Button { profileName = ZagRuntimeTextBridge.text("Profile {0}", String(model.uiContainers.count + 1)); namingProfile = true } label: {
+                        Label(ZagRuntimeTextBridge.text("New Profile"), systemImage: "plus")
+                    }
+                    .disabled(dataLocked || busy != nil)
+                } else {
+                    Button { toggleFavorite() } label: {
+                        Label(ZagRuntimeTextBridge.text(isFavorite ? "Remove from Favorites" : "Add to Favorites"), systemImage: isFavorite ? "star.fill" : "star")
+                    }
+                }
+            }
+        }
+        .background {
+            NavigationLink(isActive: $pushProfiles) {
+                ZagGuestDetailView(presentation: presentation, model: model, showsProfiles: true)
+            } label: { EmptyView() }
+            .opacity(0).accessibilityHidden(true)
+        }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in stateTick &+= 1 }
+        .alert(ZagRuntimeTextBridge.text("Remove the app and keep its data?"), isPresented: $confirmKeep) {
+            Button(ZagRuntimeTextBridge.text("Remove"), role: .destructive) { remove(keepData: true) }
+            Button(ZagRuntimeTextBridge.text("Cancel"), role: .cancel) {}
+        } message: { Text(ZagRuntimeTextBridge.text("Its profiles stay and are attached again when you reinstall it from Zag Store.")) }
+    }
+
+    private var isFavorite: Bool { favoriteKeys.split(separator: "\n").contains(Substring(bundleFolder)) }
+    private func toggleFavorite() {
+        var set = Set(favoriteKeys.split(separator: "\n").map(String.init))
+        if set.contains(bundleFolder) { set.remove(bundleFolder) } else { set.insert(bundleFolder) }
+        favoriteKeys = set.sorted().joined(separator: "\n")
+    }
+
+    /// Any guest running or starting: the runtime refuses data operations.
+    private var dataLocked: Bool {
+        ZagHostLibrary.profileMaintenanceActive || ZagGuestSwitch.inProgress || ZagGuestSwitch.launchClaimed || !ZagGuestSwitch.running().isEmpty
+    }
+
+    private var catalogSource: ZagContainerCatalogItem? {
+        presentation?.catalog.filter { $0.bundleIdentifier == model.appInfo.bundleIdentifier() }
+            .max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }
+    }
+
+    @available(iOS 16.0, *)
+    private var guestSnapshot: ZagGuestSnapshot {
+        let running = Set(ZagGuestSwitch.running().filter { $0.bundle == bundleFolder }.compactMap(\.dataFolder))
+        var snapshot = ZagGuestSnapshot()
+        snapshot.name = ZagGuestPreferences.displayName(model)
+        snapshot.originalName = model.appInfo.displayName() ?? ""
+        snapshot.version = model.appInfo.version() ?? "?"
+        snapshot.bundleIdentifier = model.appInfo.bundleIdentifier() ?? ""
+        snapshot.tint = ZagWorkspaceRuntime.tint(model)
+        snapshot.icon = AnyView(ZagGuestIcon(model: model, side: 96))
+        snapshot.favorite = isFavorite
+        if presentation?.signer != nil {
+            switch ZagGuestSigning.status(of: model, signer: presentation?.signer) {
+            case .current: snapshot.signing = .current
+            case .needsResigning: snapshot.signing = .needsResigning
+            default: snapshot.signing = .unknown
+            }
+        }
+        let source = catalogSource
+        snapshot.canResign = source != nil
+        if let source, ZagContainerCatalogItem.isNewer(source.version, than: model.appInfo.version()) { snapshot.update = source.version }
+        snapshot.profiles = model.uiContainers.map { container in
+            let folder = container.folderName
+            return ZagGuestProfile(id: folder, name: container.name, isDefault: folder == model.uiDefaultDataFolder,
+                                   size: profileSizes[folder], lastOpened: ZagGuestPreferences.lastOpened(profile: folder),
+                                   running: running.contains(folder),
+                                   windowMode: UserDefaults.standard.string(forKey: "ZagStore.containerWindowMode." + folder) ?? "default",
+                                   hasSavedWindow: ZagGuestPreferences.windowFrame(profile: folder) != nil)
+        }
+        snapshot.launchMedian = ZagLaunchTiming.median(bundleFolder)
+        snapshot.launchSamples = ZagLaunchTiming.samples(bundleFolder).count
+        snapshot.backups = automaticBackups.map { url in
+            ZagGuestBackup(id: url.path, date: (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast,
+                           profileName: backupProfiles[url.path])
+        }
+        snapshot.autoBackup = autoBackup
+        snapshot.canRun = canRunGuests
+        snapshot.dataLocked = dataLocked
+        snapshot.busy = busy != nil || switchRequest != nil
+        return snapshot
+    }
+
+    @available(iOS 16.0, *)
+    private var guestActions: ZagGuestActions {
+        let container: (String) -> LCContainer? = { id in model.uiContainers.first { $0.folderName == id } }
+        var actions = ZagGuestActions()
+        actions.open = { launch($0) }
+        actions.toggleFavorite = { toggleFavorite() }
+        actions.update = { catalogSource?.install() }
+        actions.resign = { catalogSource?.install() }
+        actions.setAutoBackup = { autoBackup = $0; ZagGuestPreferences.setBacksUpBeforeUpdate($0, for: bundleFolder) }
+        actions.shareBackup = { path in
+            guard automaticBackups.contains(where: { $0.path == path }) else { return }
+            ZagShare.present(URL(fileURLWithPath: path))
+        }
+        actions.backUpAll = { Task { await backupAll() } }
+        actions.setWindowMode = { profile, mode in
+            for folder in profile.map({ [$0] }) ?? model.uiContainers.map(\.folderName) where UUID(uuidString: folder) != nil {
+                let key = "ZagStore.containerWindowMode." + folder
+                if mode == "default" { UserDefaults.standard.removeObject(forKey: key) } else { UserDefaults.standard.set(mode, forKey: key) }
+            }
+            stateTick &+= 1
+        }
+        actions.resetWindow = { profile in
+            for folder in profile.map({ [$0] }) ?? model.uiContainers.map(\.folderName) { ZagGuestPreferences.setWindowFrame(nil, profile: folder) }
+            stateTick &+= 1
+        }
+        actions.editName = { customName = ZagGuestPreferences.customName(bundleFolder) ?? ""; editingName = true }
+        actions.clearCache = { profile in
+            Task {
+                if let profile, let c = container(profile) { await clearCaches(c) }
+                else { await clearAllCaches() }
+            }
+        }
+        actions.manageProfiles = { pushProfiles = true }
+        actions.remove = { keep in if keep { confirmKeep = true } else { confirmRemove = true } }
+        actions.backUp = { id in if let c = container(id) { Task { await backup(c) } } }
+        actions.makeDefault = { id in if let c = container(id) { ZagHostLibrary.makeDefault(c, of: model); stateTick &+= 1 } }
+        actions.rename = { id in if let c = container(id) { newName = c.name; renaming = c } }
+        actions.duplicate = { id in if let c = container(id) { Task { await duplicate(c) } } }
+        actions.erase = { id in confirmErase = container(id) }
+        actions.delete = { id in confirmDelete = container(id) }
+        actions.newProfile = { profileName = ZagRuntimeTextBridge.text("Profile {0}", String(model.uiContainers.count + 1)); namingProfile = true }
+        actions.restore = { importing = true }
+        return actions
+    }
+
+    /// Every profile, one archive each, offered together in the share sheet.
+    private func backupAll() async {
+        guard busy == nil else { return }
+        var files: [URL] = []
+        for container in model.uiContainers {
+            busy = ZagRuntimeTextBridge.text("Backing up “{0}”…", container.name)
+            do { files.append(try await ZagHostLibrary.backup(container, of: model)) }
+            catch {
+                busy = nil
+                message = (ZagRuntimeTextBridge.text("Couldn’t Back Up"), error.localizedDescription)
+                return
+            }
+        }
+        busy = nil
+        ZagShare.present(files)
+    }
+
+    private func clearAllCaches() async {
+        guard busy == nil else { return }
+        busy = ZagRuntimeTextBridge.text("Clearing Cache…")
+        var freed: Int64 = 0
+        do {
+            for container in model.uiContainers { freed += try await ZagHostLibrary.clearCaches(container) }
+            busy = nil
+            message = (ZagRuntimeTextBridge.text("Cache Cleared"), ZagRuntimeTextBridge.text("{0} freed. Documents and settings were not changed.",
+                ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)))
+        } catch {
+            busy = nil
+            message = ("Couldn’t Complete", error.localizedDescription)
+        }
+        await loadSizes()
+    }
+
+    private func loadBackupProfiles() async {
+        let urls = automaticBackups
+        backupProfiles = await Task.detached(priority: .utility) {
+            Dictionary(urls.compactMap { url in (try? ZagDataArchive.manifest(of: url)).map { (url.path, $0.profileName) } }, uniquingKeysWith: { a, _ in a })
+        }.value
+    }
 
     @ViewBuilder
     private var appSection: some View {
@@ -1443,11 +1645,13 @@ struct ZagGuestDetailView: View {
 
 @MainActor
 enum ZagShare {
-	static func present(_ file: URL) {
-		guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+	static func present(_ file: URL) { present([file]) }
+
+	static func present(_ files: [URL]) {
+		guard !files.isEmpty, let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
 		var top = root
 		while let next = top.presentedViewController { top = next }
-		let controller = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+		let controller = UIActivityViewController(activityItems: files, applicationActivities: nil)
 		controller.popoverPresentationController?.sourceView = top.view
 		controller.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
 		top.present(controller, animated: true)
