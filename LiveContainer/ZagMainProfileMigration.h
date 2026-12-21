@@ -1,5 +1,5 @@
 // Host-only migration of recognised, non-synchronizing generic-password items.
-// No password/key bytes, persistent references or account names leave Security.
+// No password/key bytes or persistent references are retrieved. Account metadata is transient.
 // No delete, add, certificate enrollment or profile mutation in this module.
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
@@ -40,7 +40,7 @@ static NSString *ZagMigrationAccountDigest(NSString *account) {
 
 // Exact ownership allowlist, non-synchronizable generic passwords only.
 // Other classes are deliberately NOT moved by this candidate.
-static NSDictionary *ZagMigrationSnapshot(NSString *group, NSString **reason) {
+static NSDictionary *ZagMigrationSnapshotWithAccounts(NSString *group, NSMutableDictionary *accounts, NSString **reason) {
     for (id kind in @[(__bridge id)kSecClassInternetPassword, (__bridge id)kSecClassKey, (__bridge id)kSecClassCertificate]) {
         OSStatus s = SecItemCopyMatching((__bridge CFDictionaryRef)ZagMigrationQuery(group, kind), NULL);
         if (s != errSecItemNotFound) {
@@ -81,9 +81,18 @@ static NSDictionary *ZagMigrationSnapshot(NSString *group, NSString **reason) {
         if (!arr) { arr = [NSMutableArray array]; snapshot[service] = arr; }
         if ([arr containsObject:digest]) return nil;
         [arr addObject:digest];
+        if (accounts) {
+            NSMutableDictionary *byDigest = accounts[service];
+            if (!byDigest) { byDigest = [NSMutableDictionary dictionary]; accounts[service] = byDigest; }
+            byDigest[digest] = account;
+        }
     }
     for (NSString *service in snapshot.allKeys) snapshot[service] = [snapshot[service] sortedArrayUsingSelector:@selector(compare:)];
     return snapshot.copy;
+}
+
+static NSDictionary *ZagMigrationSnapshot(NSString *group, NSString **reason) {
+    return ZagMigrationSnapshotWithAccounts(group, nil, reason);
 }
 
 static BOOL ZagMigrationPlanValid(id plan) {
@@ -118,26 +127,32 @@ static BOOL ZagMigrationMatches(NSDictionary *left, NSDictionary *right, NSDicti
     return [unionPlan isEqual:plan];
 }
 
-// All selected items for the service are moved by one Security operation.
-// Source and destination exact inventories are rechecked before each move;
-// an unexpected item or conflict stops rather than overwriting or deleting.
+// Only one approved service/account identity per Security update. Raw account
+// names are used transiently as query selectors and never written or shown.
+// An unexpected new record cannot be selected by a broader service query.
 static BOOL ZagMigrationTransfer(NSString *from, NSString *to, NSDictionary *plan, NSString **reason) {
+    if (!from.length || !to.length || [from isEqual:to] || !ZagMigrationPlanValid(plan)) return NO;
     for (NSString *service in [plan.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-        NSDictionary *source = ZagMigrationSnapshot(from, reason);
-        NSDictionary *target = ZagMigrationSnapshot(to, reason);
-        if (!ZagMigrationMatches(source, target, plan)) {
-            if (reason) *reason = @"Migration inventory changed; no further items moved.";
-            return NO;
-        }
-        if (!source[service]) continue;
-        NSDictionary *q = @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrAccessGroup:from, (__bridge id)kSecAttrService:service,
-            (__bridge id)kSecAttrSynchronizable:@NO};
-        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)q,
-              (__bridge CFDictionaryRef)@{(__bridge id)kSecAttrAccessGroup:to});
-        if (status != errSecSuccess) {
-            if (reason) *reason = [NSString stringWithFormat:@"Keychain transfer refused (OSStatus %d).", (int)status];
-            return NO;
+        for (NSString *digest in plan[service]) {
+            NSMutableDictionary *accounts = [NSMutableDictionary dictionary];
+            NSDictionary *source = ZagMigrationSnapshotWithAccounts(from, accounts, reason);
+            NSDictionary *target = ZagMigrationSnapshot(to, reason);
+            if (!ZagMigrationMatches(source, target, plan)) {
+                if (reason) *reason = @"Migration inventory changed; no further items moved.";
+                return NO;
+            }
+            if (![source[service] containsObject:digest]) continue;
+            NSString *account = accounts[service][digest];
+            if (!account || ![ZagMigrationAccountDigest(account) isEqual:digest]) return NO;
+            NSDictionary *q = @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrAccessGroup:from, (__bridge id)kSecAttrService:service,
+                (__bridge id)kSecAttrAccount:account, (__bridge id)kSecAttrSynchronizable:@NO};
+            OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)q,
+                  (__bridge CFDictionaryRef)@{(__bridge id)kSecAttrAccessGroup:to});
+            if (status != errSecSuccess) {
+                if (reason) *reason = [NSString stringWithFormat:@"Keychain transfer refused (OSStatus %d).", (int)status];
+                return NO;
+            }
         }
     }
     NSDictionary *source = ZagMigrationSnapshot(from, reason);

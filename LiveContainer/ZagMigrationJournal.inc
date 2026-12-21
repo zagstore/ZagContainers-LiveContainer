@@ -32,7 +32,10 @@ static BOOL ZagMigrationClear(void) {
     if (!url) return NO;
     // Clear the flag first: the journal itself remains a gate until removal.
     [NSUserDefaults.standardUserDefaults removeObjectForKey:ZagMigrationPendingKey];
-    if (![NSFileManager.defaultManager removeItemAtURL:url error:nil]) return NO;
+    if (![NSFileManager.defaultManager removeItemAtURL:url error:nil]) {
+        [NSUserDefaults.standardUserDefaults setBool:YES forKey:ZagMigrationPendingKey];
+        return NO;
+    }
     return !ZagMigrationJournalExists();
 }
 static BOOL ZagMigrationJournalValid(NSDictionary *j, NSString *appID, NSString *vault) {
@@ -70,7 +73,7 @@ static BOOL ZagMigrationResume(NSString *appID, NSString *vault, NSString *group
     }
     if ([phase isEqual:@"forward"] || [phase isEqual:@"complete"]) {
         NSDictionary *old = ZagMigrationSnapshot(appID, reason), *dest = ZagMigrationSnapshot(vault, reason);
-        if ([phase isEqual:@"forward"] && dest && dest.count == 0 && old && ![old isEqual:plan]) {
+        if ([phase isEqual:@"forward"] && dest && dest.count == 0 && ![old isEqual:plan]) {
             if (ZagMigrationClear()) *reason = @"Credential inventory changed before migration. Restart and approve the new inventory.";
             return NO;
         }
