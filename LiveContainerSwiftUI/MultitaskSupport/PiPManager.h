@@ -7,7 +7,7 @@
 @import Foundation;
 @import AVKit;
 @import UIKit;
-#import "FoundationPrivate.h"
+#import "../../LiveContainer/FoundationPrivate.h"
 #import "AppSceneViewController.h"
 
 API_AVAILABLE(ios(16.0))

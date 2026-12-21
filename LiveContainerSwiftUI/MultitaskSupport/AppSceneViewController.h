@@ -5,7 +5,7 @@
 //  Created by s s on 2025/5/17.
 //
 #import "UIKitPrivate+MultitaskSupport.h"
-#import "FoundationPrivate.h"
+#import "../../LiveContainer/FoundationPrivate.h"
 @import UIKit;
 @import Foundation;
 
@@ -34,6 +34,7 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) _UIScenePresenter *presenter;
 @property(nonatomic) _UISceneHostingController *hostingController API_AVAILABLE(ios(17.0));
 - (instancetype)initWithBundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID delegate:(id<AppSceneViewControllerDelegate>)delegate;
+- (instancetype)initWithBundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID delegate:(id<AppSceneViewControllerDelegate>)delegate launchURL:(NSString*)launchURL;
 - (void)setBackgroundNotificationEnabled:(bool)enabled;
 - (void)updateFrameWithSettingsBlock:(void (^)(UIMutableApplicationSceneSettings *settings))block;
 - (void)updateSettingsWithBlock:(void(^)(UIMutableApplicationSceneSettings *settings))block;
@@ -42,5 +43,12 @@ API_AVAILABLE(ios(16.0))
 - (void)openURLScheme:(NSString *)urlString;
 - (void)handleStatusBarTapAction:(UIAction *)action;
 - (BOOL)usesHostingControllerAPI;
+// Integrated Zag Store, main thread only. Controllers whose guest is starting
+// or running: not yet cleaned up, or with an extension request still pending.
++ (NSArray<AppSceneViewController *> *)zagActiveControllers;
+// Close for a guest switch: the window's own close (SIGTERM, SIGKILL after 3 s).
+// A guest still starting is ended as soon as its request begins, never shown.
+- (void)zagClose;
+@property(nonatomic, readonly) BOOL zagReadyForConcurrentLaunch;
 @end
 

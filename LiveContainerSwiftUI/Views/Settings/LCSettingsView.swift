@@ -58,7 +58,7 @@ struct LCSettingsView: View {
     @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) var deviceUDID: String = ""
     @AppStorage("LCJITEnablerType", store: LCUtils.appGroupUserDefault) var JITEnabler: JITEnablerType = .SideJITServer
     
-    @State var store : Store = .Unknown
+    @State var store : LCStoreKind = .unknown
     
     @AppStorage("LCLoadTweaksToSelf") var injectToLCItelf = false
     @AppStorage("LCIgnoreJITOnLaunch") var ignoreJITOnLaunch = false
@@ -82,9 +82,11 @@ struct LCSettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                if sharedModel.multiLCStatus != 2 {
+                if sharedModel.multiLCStatus != 2 && !LCSharedUtils.isIntegratedZagStore() {
                     Section{
-                        if !certificateDataFound {
+                        // Zag Containers: the host never holds a signing
+                        // certificate; guests arrive signed by Zag Store.
+                        if false {
                             Button {
                                 Task{ await importCertificate() }
                             } label: {
@@ -97,7 +99,7 @@ struct LCSettingsView: View {
                                 Text("lc.settings.removeCertificate".loc)
                             }
                         }
-                        if store == .AltStore || store == .SideStore {
+                        if false {
                             Button {
                                 Task{ await importCertificateFromSideStore() }
                             } label: {
@@ -121,7 +123,7 @@ struct LCSettingsView: View {
                         Text("lc.settings.jitLessDesc".loc)
                     }
                 }
-                if (store != .Unknown && store != .ADP) || LCUtils.isAppGroupAltStoreLike() {
+                if (store != .unknown && store != .ADP) || LCUtils.isAppGroupAltStoreLike() {
                     Section{
                         NavigationLink {
                             LCMultiLCManagementView()
@@ -410,7 +412,7 @@ struct LCSettingsView: View {
                     certificateRemoveAlert.close(result: false)
                 }
             } message: {
-                Text("lc.settings.removeCertificateDesc".loc)
+                Text(verbatim: "lc.settings.removeCertificateDesc".loc)
             }
             .alert("lc.settings.importCertFromBuiltinSideStore".loc, isPresented: $certificateImportFromBuiltInSideStoreAlert.show) {
                 Button {
@@ -575,9 +577,9 @@ struct LCSettingsView: View {
             return
         }
 
-        LCUtils.appGroupUserDefault.set(certificateData, forKey: "LCCertificateData")
-        LCUtils.appGroupUserDefault.set(certificatePassword, forKey: "LCCertificatePassword")
-        LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
+        UserDefaults.standard.set(certificateData, forKey: "LCCertificateData")
+        UserDefaults.standard.set(certificatePassword, forKey: "LCCertificatePassword")
+        UserDefaults.standard.set(NSDate.now, forKey: "LCCertificateUpdateDate")
         certificateDataFound = true
 
         UserDefaults.standard.set(LCSharedUtils.appGroupID(), forKey: "LCAppGroupID")
@@ -640,7 +642,7 @@ struct LCSettingsView: View {
         }
         
         let storeScheme : String
-        if store == .AltStore {
+        if store == .altStore {
             storeScheme = "altstore-classic"
         } else {
             storeScheme = "sidestore"
@@ -654,20 +656,22 @@ struct LCSettingsView: View {
         await UIApplication.shared.open(url)
     }
     func onSideStoreCertificateCallback(certificateData: Data, password: String) {
-        LCUtils.appGroupUserDefault.set(certificateData, forKey: "LCCertificateData")
-        LCUtils.appGroupUserDefault.set(password, forKey: "LCCertificatePassword")
-        LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
+        guard !LCSharedUtils.isIntegratedZagStore() else { return }
+        UserDefaults.standard.set(certificateData, forKey: "LCCertificateData")
+        UserDefaults.standard.set(password, forKey: "LCCertificatePassword")
+        UserDefaults.standard.set(NSDate.now, forKey: "LCCertificateUpdateDate")
         certificateDataFound = true
     }
     
     func removeCertificate() async {
+        guard !LCSharedUtils.isIntegratedZagStore() else { return }
         guard let doRemove = await certificateRemoveAlert.open(), doRemove else {
             return
         }
 
-        LCUtils.appGroupUserDefault.set(nil, forKey: "LCCertificateData")
-        LCUtils.appGroupUserDefault.set(nil, forKey: "LCCertificatePassword")
-        LCUtils.appGroupUserDefault.set(nil, forKey: "LCCertificateUpdateDate")
+        UserDefaults.standard.removeObject(forKey: "LCCertificateData")
+        UserDefaults.standard.removeObject(forKey: "LCCertificatePassword")
+        UserDefaults.standard.removeObject(forKey: "LCCertificateUpdateDate")
         certificateDataFound = false
 
         UserDefaults.standard.set(nil, forKey: "LCAppGroupID")
@@ -701,7 +705,8 @@ struct LCSettingsView: View {
     }
     
     func handleURL(url: URL) {
-        if url.host == "certificate" {
+        // Zag Containers: certificate links are refused (no signing material in the host).
+        if false, url.host == "certificate" {
             if let components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 let queryItems = components.queryItems?.reduce(into: [String: String]()) { $0[$1.name.lowercased()] = $1.value } ?? [:]
                 guard let encodedCert = queryItems["cert"]?.removingPercentEncoding,

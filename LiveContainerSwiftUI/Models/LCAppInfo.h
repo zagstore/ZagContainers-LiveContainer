@@ -1,11 +1,11 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import "LCUtils.h"
+#import "../Utilities/LCUtils.h"
 
 typedef NS_ENUM(NSInteger, LCOrientationLock){
-    Disabled = 0,
-    Landscape = 1,
-    Portrait = 2
+    LCOrientationLockDisabled = 0,
+    LCOrientationLockLandscape = 1,
+    LCOrientationLockPortrait = 2
 };
 
 typedef NS_ENUM(NSInteger, MultitaskSpecified){

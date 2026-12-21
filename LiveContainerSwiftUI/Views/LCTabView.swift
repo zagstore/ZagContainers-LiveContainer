@@ -17,40 +17,11 @@ struct LCTabView: View {
     @EnvironmentObject var sceneDelegate: SceneDelegate
     @State var shouldToggleMainWindowOpen = false
     @Environment(\.scenePhase) var scenePhase
-    @StateObject var downloadHelper = DownloadHelper()
 
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
     var body: some View {
-        TabView(selection: $sharedModel.selectedTab) {
-            if DataManager.shared.model.multiLCStatus != 2 {
-                LCSourcesView()
-                    .tabItem {
-                        Label("lc.tabView.sources".loc, systemImage: "books.vertical")
-                    }
-                    .tag(LCTabIdentifier.sources)
-            }
-            LCAppListView()
-                .tabItem {
-                    Label("lc.tabView.apps".loc, systemImage: "square.stack.3d.up.fill")
-                }
-                .tag(LCTabIdentifier.apps)
-            if DataManager.shared.model.multiLCStatus != 2 {
-                LCTweaksView()
-                    .tabItem{
-                        Label("lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver")
-                    }
-                    .tag(LCTabIdentifier.tweaks)
-            }
-            
-            LCSettingsView()
-                .tabItem {
-                    Label("lc.tabView.settings".loc, systemImage: "gearshape.fill")
-                }
-                .tag(LCTabIdentifier.settings)
-        }
-        .downloadAlert(helper: downloadHelper)
-        .environmentObject(downloadHelper)
+        ZagContainersView()
         .alert("lc.common.error".loc, isPresented: $errorShow){
             Button("lc.common.ok".loc, action: {
             })
@@ -100,7 +71,6 @@ struct LCTabView: View {
             checkTeamId()
             checkAndSaveBundleId()
             checkGetTaskAllow()
-            checkPrivateContainerBookmark()
         }
         .onReceive(pub) { out in
             if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
@@ -115,33 +85,8 @@ struct LCTabView: View {
     }
     
     func dispatchURL(url: URL) {
-        repeat {
-            if url.isFileURL {
-                sharedModel.selectedTab = .apps
-                break
-            }
-            if url.scheme?.lowercased() == "sidestore" {
-                sharedModel.selectedTab = .apps
-                break
-            }
-            
-            guard let host = url.host?.lowercased() else {
-                return
-            }
-            
-            switch host {
-            case "livecontainer-launch", "install", "open-web-page", "open-url":
-                sharedModel.selectedTab = .apps
-            case "certificate":
-                sharedModel.selectedTab = .settings
-            case "source":
-                sharedModel.selectedTab = .sources
-            default:
-                return
-            }
-            
-        } while(false)
-
+        guard ZagContainersView.claims(url) else { return }
+        sharedModel.selectedTab = .zag
         sharedModel.deepLink = url
     }
     
@@ -160,7 +105,7 @@ struct LCTabView: View {
         var errorStr = UserDefaults.standard.string(forKey: "error")
         
         if errorStr == nil && UserDefaults.standard.bool(forKey: "SigningInProgress") {
-            errorStr = "lc.signer.crashDuringSignErr".loc
+            errorStr = "Signing was interrupted. Prepare the app again in Zag Store and update it in place."
             UserDefaults.standard.removeObject(forKey: "SigningInProgress")
         }
         
@@ -187,7 +132,7 @@ struct LCTabView: View {
                 return
             }
             if certificateTeamId != primaryLCTeamId {
-                errorInfo = "lc.settings.multiLC.teamIdMismatch".loc
+                errorInfo = "The signing team changed. Use the original team in Zag Store to update this host in place."
                 errorShow = true
                 return
             }
@@ -205,7 +150,7 @@ struct LCTabView: View {
                 return
             }
             if currentTeamId != primaryLCTeamId {
-                errorInfo = "lc.settings.multiLC.teamIdMismatch".loc
+                errorInfo = "The signing team changed. Use the original team in Zag Store to update this host in place."
                 errorShow = true
                 return
             }
@@ -241,7 +186,7 @@ struct LCTabView: View {
         }
         
         if(bundleId != correctBundleId) {
-            errorInfo = "lc.settings.bundleIdMismatch %@ %@".localizeWithFormat(bundleId, correctBundleId)
+            errorInfo = "The host ID does not match its signing profile. Use the original host ID and team in Zag Store."
             errorShow = true
         }
         UserDefaults.standard.set(true, forKey: "LCBundleIdChecked")
@@ -250,7 +195,7 @@ struct LCTabView: View {
     func checkGetTaskAllow() {
         let task = SecTaskCreateFromSelf(nil)
         guard let value = SecTaskCopyValueForEntitlement(task, "get-task-allow" as CFString, nil), (value.takeRetainedValue() as? NSNumber)?.boolValue ?? false else {
-            errorInfo = "lc.settings.notDevCert".loc
+            errorInfo = "Zag Containers needs development signing. Update this host in place from Zag Store using the original development identity."
             errorShow = true
             return
         }

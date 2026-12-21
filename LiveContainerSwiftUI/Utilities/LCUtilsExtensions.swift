@@ -8,7 +8,11 @@
 import LocalAuthentication
 
 extension LCUtils {
-    public static let appGroupUserDefault = UserDefaults.init(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard
+    /// Integrated Zag Store: the Store-private suite (`UserDefaults.lcShared()`),
+    /// never the guest-writable runtime App Group. Standalone hosts: upstream.
+    public static let appGroupUserDefault = LCSharedUtils.isIntegratedZagStore()
+        ? (UserDefaults.lcShared() ?? UserDefaults.standard)   // both Store-private
+        : (UserDefaults.init(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard)
     
     public static func signTweaks(tweakFolderUrl: URL, force : Bool = false, progressHandler : ((Progress) -> Void)? = nil) async throws {
         guard LCSharedUtils.certificatePassword() != nil else {
@@ -157,9 +161,9 @@ extension LCUtils {
     
     public static func getStoreName() -> String {
         switch LCUtils.store() {
-        case .AltStore:
+        case .altStore:
             return "AltStore"
-        case .SideStore:
+        case .sideStore:
             return "SideStore"
         case .ADP:
             return "ADP"

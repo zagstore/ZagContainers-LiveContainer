@@ -129,8 +129,18 @@ void hook_readyPlugIns(id self, SEL _cmd, NSArray<PKHostPlugIn*>* plugins, bool 
         return;
     }
 
+    NSError *configurationError = nil;
+    NSDictionary *configuration = prepareGuestPlugInConfig(guestBundle, &configurationError);
+    if (!configuration) {
+        ready(configurationError ?: LCGuestExtensionError(@"Unable to prepare guest process configuration"), nil, nil);
+        return;
+    }
     [LCLivePlugIn startServer];
-    LCLivePlugIn* lp = [[LCLivePlugIn alloc] initWithUUID:[plugin uuid] configuration:prepareGuestPlugInConfig(guestBundle, nil)];
+    LCLivePlugIn* lp = [[LCLivePlugIn alloc] initWithUUID:[plugin uuid] configuration:configuration];
+    if (!lp) {
+        ready(LCGuestExtensionError(@"Guest process configuration failed secure validation"), nil, nil);
+        return;
+    }
     
     orig_readyPlugIns(self, _cmd, plugins, synchronously, environment, languages, persona, sandbox, ^(NSError *error, NSArray<NSNumber *> *pids,NSArray<NSUUID *> *uuids) {
         do {

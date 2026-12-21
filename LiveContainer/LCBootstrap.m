@@ -1,3 +1,4 @@
+#import <objc/message.h>
 #import "FoundationPrivate.h"
 #import "LCMachOUtils.h"
 #import "LCSharedUtils.h"
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include "../litehook/src/litehook.h"
 #import "Tweaks/Tweaks.h"
+#import "Tweaks/ZagGuestBundleSeal.h"
 #include <mach-o/ldsyms.h>
 
 extern char **environ;
@@ -38,9 +40,19 @@ bool sideStoreExist = false;
 + (instancetype)lcUserDefaults {
     return lcUserDefaults;
 }
+// Integrated Zag Store: every guest can write the runtime App Group (guest code
+// runs in LiveProcess, which is entitled to it), so the Store never reads its
+// own LiveContainer preferences from there. The Store process gets a private
+// suite instead; LiveProcess and standalone hosts keep the shared group.
+static NSString *const LCZagStorePreferencesSuite = @"app.zagstore.runtime.store-preferences";
+static NSUserDefaults *LCMakeSharedDefaults(void) {
+    if (LCSharedUtils.isIntegratedZagStore) return [[NSUserDefaults alloc] initWithSuiteName:LCZagStorePreferencesSuite];
+    return [[NSUserDefaults alloc] initWithSuiteName:[LCSharedUtils appGroupID]];
+}
+
 + (instancetype)lcSharedDefaults {
     if(!lcSharedDefaults) {
-        lcSharedDefaults = [[NSUserDefaults alloc] initWithSuiteName: [LCSharedUtils appGroupID]];
+        lcSharedDefaults = LCMakeSharedDefaults();
     }
     return lcSharedDefaults;
 }
@@ -198,13 +210,14 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
     } else if (dyldConfig->mainExecutablePath_18_4 != 0 && dyldConfig->mainExecutablePath_18_4[0] == '/') {
         mainExecutablePathPtr = &(dyldConfig->mainExecutablePath_18_4);
     } else {
-        assert(mainExecutablePathPtr != 0);
+        NSLog(@"[LCBootstrap] no supported dyld executable-path field was found");
+        return -1;
     }
 
-    kern_return_t ret = builtin_vm_protect(mach_task_self(), (mach_vm_address_t)dyldConfig, sizeof(dyldConfig), false, PROT_READ | PROT_WRITE);
+    kern_return_t ret = vm_protect(mach_task_self(), (mach_vm_address_t)dyldConfig, sizeof(*dyldConfig), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LCBootstrap] vm_protect denied dyld configuration update: %d", ret);
+        return -1;
     }
     *mainExecutablePathPtr = newPath;
     
@@ -213,21 +226,24 @@ int hook__NSGetExecutablePath_overwriteExecPath(DyldAPI* dyldApiInstancePtr, cha
         dyldConfig->mainExecutablePathLen_27_0 = strlen(newPath);
     }
     
+    ret = vm_protect(mach_task_self(), (mach_vm_address_t)dyldConfig, sizeof(*dyldConfig), false, PROT_READ);
     if(ret != KERN_SUCCESS) {
-        os_thread_self_restrict_tpro_to_ro();
+        NSLog(@"[LCBootstrap] failed to restore dyld configuration read-only protection: %d", ret);
+        abort();
     }
 
     return 0;
 }
 
-void overwriteExecPath(const char *newExecPath) {
+BOOL overwriteExecPath(const char *newExecPath) {
     // dyld4 stores executable path in a different place (iOS 15.0 +)
     // https://github.com/apple-oss-distributions/dyld/blob/ce1cc2088ef390df1c48a1648075bbd51c5bbc6a/dyld/DyldAPIs.cpp#L802
     int (*orig__NSGetExecutablePath)(void* dyldPtr, char* buf, uint32_t* bufsize);
-    performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, hook__NSGetExecutablePath_overwriteExecPath);
-    _NSGetExecutablePath((char*)newExecPath, NULL);
+    if (!performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, hook__NSGetExecutablePath_overwriteExecPath)) return NO;
+    int result = _NSGetExecutablePath((char*)newExecPath, NULL);
     // put the original function back
-    performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, orig__NSGetExecutablePath);
+    BOOL restored = performHookDyldApi("_NSGetExecutablePath", 2, (void**)&orig__NSGetExecutablePath, orig__NSGetExecutablePath);
+    return result == 0 && restored;
 }
 
 static void *getAppEntryPoint(void *handle) {
@@ -287,19 +303,15 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     overwriteMainCFBundle();
     const char *executablePath = strdup(bundle.executablePath.fileSystemRepresentation);
     *_CFGetProcessPath() = executablePath;
-    overwriteExecPath(executablePath);
+    if (!overwriteExecPath(executablePath)) return @"The OS denied the guest executable-path memory update.";
     NUDGuestHooksInit();
     NSFMGuestExtensionHooksInit(request[@"parentContainerPath"]);
     NSURLSCGuestHooksInit();
     GuestExtensionHooksInit();
 
-    if (!LCSharedUtils.certificatePassword && !isSideStore) {
-#if !TARGET_OS_SIMULATOR
-        if(@available(iOS 26.0 ,*))  {
-            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
-        }
-#endif
-        if (checkJITEnabled()) init_bypassDyldLibValidation();
+    BOOL hasSignedGuestPackage = [guestAppInfo[@"ZagPresigned"] boolValue] && [guestAppInfo[@"dontSign"] boolValue];
+    if (!LCSharedUtils.certificatePassword && !isSideStore && !hasSignedGuestPackage) {
+        return @"Guest extensions require a package prepared and signed by Zag Store.";
     }
     DyldHooksInit(false, true, 0);
     appMainImageIndex = _dyld_image_count();
@@ -309,11 +321,11 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     };
     NSDictionary *patchInfo = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"LCAppExtension.plist"]];
     if (@available(iOS 27.0, *)) {
-        if ([patchInfo[@"segCountMismatch"] boolValue]) bypass_linkedit_checks(load);
-        else load();
-    } else {
-        load();
+        if ([patchInfo[@"segCountMismatch"] boolValue]) {
+            return @"This guest executable has an unsupported Mach-O segment layout.";
+        }
     }
+    load();
     if (!handle) {
         const char *error = dlerror();
         return error ? @(error) : @"Unable to load the guest extension";
@@ -329,15 +341,93 @@ NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], cha
     return nil;
 }
 
+// Zag Containers: a guest that was patched and signed off-device by the same team as this
+// host runs JIT-less without the host holding any certificate. dyld still enforces the
+// guest's code signature and team, so an unsigned or foreign guest fails to load.
+static BOOL ZagIsPresignedGuest(NSString *selectedApp) {
+    if (selectedApp.length == 0 || [selectedApp containsString:@"/"] || [selectedApp hasPrefix:@"."]) return NO;
+    NSString *path = [NSString stringWithFormat:@"%s/Documents/Applications/%@/LCAppInfo.plist", getenv("LC_HOME_PATH"), selectedApp];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:path];
+    return [info[@"ZagPresigned"] boolValue] && [info[@"dontSign"] boolValue];
+}
+
+static inline void LCStage(NSString *stage, NSString *detail) { if (isLiveProcess) LCRuntimeCheckpoint(stage, detail); }
+
+// Seal sent by the integrated Store for this launch (LiveProcess main sets it
+// from the validated request; never persisted).
+static NSString *lcExpectedGuestBundleDigest = nil;
+static NSDictionary *zagIntegratedLaunchRequest;
+void LCSetIntegratedLaunchRequest(NSDictionary *request) {
+    zagIntegratedLaunchRequest = [request copy];
+}
+void LCSetExpectedGuestBundleDigest(NSString *digest) {
+    lcExpectedGuestBundleDigest = ZagIsGuestBundleDigest(digest) ? [digest copy] : nil;
+}
+
+// Passive observers in the runtime (not the guest): record the guest's own
+// lifecycle milestones so a launch that stalls after main() is still located.
+static void LCObserveGuestLifecycle(void) {
+    NSDictionary<NSString *, NSString *> *stages = @{
+        @"UIApplicationDidFinishLaunchingNotification": @"app-did-finish-launching",
+        @"UISceneWillConnectNotification": @"scene-will-connect",
+        @"UISceneDidActivateNotification": @"scene-did-activate",
+        @"UIWindowDidBecomeVisibleNotification": @"window-visible",
+        @"UIApplicationDidBecomeActiveNotification": @"app-did-become-active",
+        @"UISceneDidEnterBackgroundNotification": @"scene-did-enter-background",
+        @"UISceneDidDisconnectNotification": @"scene-did-disconnect",
+        @"UIApplicationWillTerminateNotification": @"app-will-terminate",
+    };
+    static NSMutableSet *seen; seen = [NSMutableSet set];
+    for (NSString *name in stages) {
+        NSString *stage = stages[name];
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            BOOL repeatable = [stage isEqualToString:@"scene-did-enter-background"] || [stage isEqualToString:@"scene-did-activate"];
+            @synchronized (seen) {
+                if (!repeatable && [seen containsObject:stage]) return;
+                [seen addObject:stage];
+            }
+            LCRuntimeCheckpoint(stage, NSStringFromClass([note.object class]));
+            if ([stage isEqualToString:@"window-visible"] && [seen containsObject:@"scene-did-activate"]) LCRuntimeCheckpointLaunchCompleted();
+            if ([stage isEqualToString:@"scene-did-activate"] && [seen containsObject:@"window-visible"]) LCRuntimeCheckpointLaunchCompleted();
+        }];
+    }
+}
+
+// Runtime hooks are required, not best effort: a symbol pointer that could not
+// be updated (for example a TPRO-protected page, which is never circumvented)
+// leaves that image unhooked. Refuse the launch before guest code runs.
+static NSString *LCRequiredHookFailure(NSString *phase) {
+    uint32_t denied = litehook_denied_update_count();
+    if (denied == 0) return nil;
+    return [NSString stringWithFormat:@"A required runtime hook could not be installed %@ (%u symbol pointer update%@ denied, last in %s, result %d). The launch was stopped before any guest code ran.",
+            phase, denied, denied == 1 ? @"" : @"s", litehook_last_denied_section(), litehook_last_denied_result()];
+}
+
+// After the guest's main() has started there is no safe way back: an image
+// loaded later that cannot be hooked ends the process (fail closed), with the
+// reason recorded first. Plain C only: this can run inside dyld's callback.
+static void LCRequiredHookDeniedAfterLaunch(uint32_t count) {
+    char detail[160];
+    snprintf(detail, sizeof(detail), "symbol pointer update denied after guest start (%u total, last in %s, result %d)",
+             count, litehook_last_denied_section(), litehook_last_denied_result());
+    LCRuntimeCheckpointC("required-hook-denied", detail);
+    abort();
+}
+
 static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContainer, int argc, char *argv[]) {
     NSString *appError = nil;
+    LCStage(@"guest-preparing", selectedApp);
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
         sleep(100);
     }
-    if (!LCSharedUtils.certificatePassword && !isSideStore) {
+    // Integrated Zag Store: the guest exists only as the sealed launch copy in
+    // the runtime App Group; the private copy is not reachable from here. Its
+    // presigned flags are checked after the seal is verified (below).
+    BOOL zagSealedBundle = isLiveProcess && !isSideStore && LCSharedUtils.isServingIntegratedZagStore;
+    if (!zagSealedBundle && !LCSharedUtils.certificatePassword && !isSideStore && !ZagIsPresignedGuest(selectedApp)) {
 #if !TARGET_OS_SIMULATOR
         if(@available(iOS 26.0 ,*))  {
-            return @"JITLess mode is required since iOS 26. Please set it up in settings. \nPlease go to LiveContainer settings -> tap \"Import Certificate from SideStore\" / \"Import Certificate\"";
+            return @"This app needs a signed update. Prepare it again in Zag Store using the host signing identity. Keep the existing app and profiles.";
         }
 #endif
         // First of all, let's check if we have JIT
@@ -345,7 +435,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             usleep(1000*100);
         }
         if (!checkJITEnabled()) {
-            appError = @"JIT was not enabled. If you want to use LiveContainer without JIT, setup JITLess mode in settings.";
+            appError = @"This app needs a signed update. Prepare it again in Zag Store using the host signing identity. Keep the existing app and profiles.";
             return appError;
         }
     }
@@ -356,7 +446,41 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     NSURL *appGroupFolder = nil;
     
     NSString *bundlePath = 0;
-    if(!isSideStore) {
+    // Integrated Zag Store: the guest bundle exists only as the sealed launch
+    // copy in the runtime App Group (an entitled location dyld may map from);
+    // its data stays in the Store's private container (scoped bookmark).
+    if (zagSealedBundle) {
+        NSURL *root = LCSharedUtils.zagRuntimeGuestBundleRoot;
+        if (!root) return @"The runtime App Group is unavailable, so the guest cannot be loaded.";
+        if (![selectedApp isKindOfClass:NSString.class] || [selectedApp containsString:@"/"] || [selectedApp hasPrefix:@"."]) {
+            return @"The requested guest name is not valid.";
+        }
+        if (!lcExpectedGuestBundleDigest) return @"The launch carried no guest bundle seal.";
+        appGroupFolder = root.URLByDeletingLastPathComponent;
+        bundlePath = [root URLByAppendingPathComponent:selectedApp].path;
+        isSharedBundle = true;
+        NSString *sealFailure = nil;
+        NSDictionary *seal = ZagGuestBundleInventory(bundlePath, &sealFailure);
+        if (!seal) {
+            LCStage(@"guest-bundle-rejected", sealFailure);
+            return [NSString stringWithFormat:@"The guest's launch copy could not be verified (%@). Launch it again from Zag Store.", sealFailure];
+        }
+        if (![seal[@"digest"] isEqualToString:lcExpectedGuestBundleDigest]) {
+            LCStage(@"guest-bundle-rejected", [NSString stringWithFormat:@"seal %@ expected %@",
+                [seal[@"digest"] substringToIndex:12], [lcExpectedGuestBundleDigest substringToIndex:12]]);
+            return @"The guest's launch copy changed after Zag Store verified it. Nothing was loaded; launch it again from Zag Store.";
+        }
+        LCStage(@"guest-bundle-verified", [NSString stringWithFormat:@"app group copy, seal %@, %lu files",
+            [lcExpectedGuestBundleDigest substringToIndex:12], (unsigned long)[seal[@"files"] count]]);
+        guestAppInfo = [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:ZagGuestSettingsFile]];
+        // Store-prepared guests only, read from the settings the seal just
+        // verified. These flags only select the presigned route: the seal and
+        // the system's code-signature enforcement at load stay mandatory.
+        if (![guestAppInfo[@"ZagPresigned"] boolValue] || ![guestAppInfo[@"dontSign"] boolValue]) {
+            LCStage(@"guest-bundle-rejected", @"verified settings do not mark a Store-signed guest");
+            return @"This app needs a signed update. Prepare it again in Zag Store using the host signing identity. Keep the existing app and profiles.";
+        }
+    } else if(!isSideStore) {
         bundlePath = [NSString stringWithFormat:@"%@/Applications/%@", docPath, selectedApp];
     } else if (isLiveProcess) {
         bundlePath = [[NSBundle.mainBundle.bundleURL.URLByDeletingLastPathComponent.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"] path];
@@ -365,10 +489,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     
 
-    guestAppInfo = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/LCAppInfo.plist", bundlePath]];
+    if (!zagSealedBundle) guestAppInfo = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/LCAppInfo.plist", bundlePath]];
 
     // not found locally, let's look for the app in shared folder
-    if(!guestAppInfo) {
+    if(!guestAppInfo && !zagSealedBundle) {
         NSURL *appGroupPath = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:[LCSharedUtils appGroupID]];
         appGroupFolder = [appGroupPath URLByAppendingPathComponent:@"LiveContainer"];
         bundlePath = [NSString stringWithFormat:@"%@/Applications/%@", appGroupFolder.path, selectedApp];
@@ -380,6 +504,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return @"App bundle not found! Unable to read LCAppInfo.plist.";
     }
     
+    if (zagSealedBundle && [guestAppInfo[@"doUseLCBundleId"] boolValue]) {
+        // That option rewrites Info.plist inside the sealed bundle.
+        return @"This app is set to use Zag Store's bundle identifier, which isn't supported for sealed apps.";
+    }
     if([guestAppInfo[@"doUseLCBundleId"] boolValue] ) {
         NSMutableDictionary* infoPlist = [NSMutableDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/Info.plist", bundlePath]];
         CFErrorRef error = NULL;
@@ -408,6 +536,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     // find container in Info.plist
     NSString* dataUUID = selectedContainer;
+    if (zagSealedBundle && (![dataUUID isKindOfClass:NSString.class] || ![[NSUUID alloc] initWithUUIDString:dataUUID])) {
+        // The data folder comes only from the Store's request, never from the
+        // settings file in the shared bundle.
+        return @"The launch did not name a valid data profile.";
+    }
     if(!dataUUID) {
         dataUUID = guestAppInfo[@"LCDataUUID"];
     }
@@ -417,8 +550,12 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     }
     
     if(isLiveProcess && !isSideStore) {
-        lcAppUrlScheme = [lcUserDefaults stringForKey:@"hostUrlScheme"];
-        [lcUserDefaults removeObjectForKey:@"hostUrlScheme"];
+        if (LCSharedUtils.isServingIntegratedZagStore) {
+            lcAppUrlScheme = zagIntegratedLaunchRequest[@"hostUrlScheme"];
+        } else {
+            lcAppUrlScheme = [lcUserDefaults stringForKey:@"hostUrlScheme"];
+            [lcUserDefaults removeObjectForKey:@"hostUrlScheme"];
+        }
     }
     
     NSError *error;
@@ -445,11 +582,9 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         symlink(target.UTF8String, tweakLoaderPath.UTF8String);
     }
 
-    // If JIT is enabled, bypass library validation so we can load arbitrary binaries
+    // Never bypass dyld library validation. Managed guests are prepared and
+    // signed by the containing Store before they reach this runtime process.
     bool isJitEnabled = checkJITEnabled();
-    if (isJitEnabled) {
-        init_bypassDyldLibValidation();
-    }
 
     // Locate dyld image name address
     const char **path = _CFGetProcessPath();
@@ -458,7 +593,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     // Overwrite @executable_path
     const char *appExecPath = appBundle.executablePath.fileSystemRepresentation;
     *path = appExecPath;
-    overwriteExecPath(appExecPath);
+    if (!overwriteExecPath(appExecPath)) {
+        *path = oldPath;
+        return @"The OS denied the guest executable-path memory update.";
+    }
     
     // Overwrite NSUserDefaults
     if([guestAppInfo[@"doUseLCBundleId"] boolValue]) {
@@ -481,6 +619,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             }
             if([container[@"folderName"] isEqualToString:dataUUID]) {
                 NSData* bookmarkData = container[@"bookmarkData"];
+                if (zagSealedBundle && bookmarkData) {
+                    // External data storage is not used by the integrated Store; a
+                    // bookmark here could redirect this guest's data elsewhere.
+                    return @"This guest's settings name an external data location, which sealed guests do not use. Its data was not opened.";
+                }
                 if(bookmarkData && [bookmarkData isKindOfClass:NSData.class]) {
                     // we will be killed by watchdog before timedout, so we set this error beforehand.
                     [lcUserDefaults setObject:@"Bookmark resolution timed out. Is the data storage offline?" forKey:@"error"];
@@ -505,6 +648,10 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         } else {
             newHomePath = [docPath stringByAppendingPathComponent:@"SideStore"];
         }
+    } else if (zagSealedBundle) {
+        // Private data in the Store's container, reached through the scoped
+        // bookmark the Store sent. Never the App Group.
+        newHomePath = [NSString stringWithFormat:@"%@/Data/Application/%@", docPath, dataUUID];
     } else if (bookmarkURL) {
         newHomePath = bookmarkURL.path;
     } else if(isSharedBundle) {
@@ -599,6 +746,9 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         SecItemGuestHooksInit();
         NSFMGuestHooksInit();
         initDead10ccFix();
+        extern BOOL isolateAppGroup;
+        LCStage(@"guest-app-group-data", isolateAppGroup ? @"redirected into the guest's private data folder"
+                                                        : @"shared runtime App Group location");
     }
     if(isLiveProcess) {
         NSURLSCGuestHooksInit();
@@ -608,6 +758,8 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     
     BOOL hookDlopen = !isSideStore && !isSharedBundle && LCSharedUtils.certificatePassword && isLiveProcess;
     DyldHooksInit([guestAppInfo[@"hideLiveContainer"] boolValue], hookDlopen, [guestAppInfo[@"spoofSDKVersion"] unsignedIntValue]);
+    LCStage(@"dyld-hooks-installed", [NSString stringWithFormat:@"%@; %u symbol pointer updates denied",
+        hookDlopen ? @"sandbox mmap workaround active" : @"sandbox mmap workaround inactive", litehook_denied_update_count()]);
     
     if([guestContainerInfo[@"spoofIdentifierForVendor"] boolValue]) {
         NSString* idForVendorStr = guestContainerInfo[@"spoofedIdentifierForVendor"];
@@ -645,7 +797,11 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         }
         // maybe need to save selected32bitLayerBundle to static variable?
         appExecPath = strdup(selected32bitLayerBundle.executablePath.UTF8String);
-        overwriteExecPath(appExecPath);
+        if (!overwriteExecPath(appExecPath)) {
+            appError = @"The OS denied the guest executable-path memory update.";
+            *path = oldPath;
+            return appError;
+        }
     }
     if(![guestAppInfo[@"dontInjectTweakLoader"] boolValue]) {
         tweakLoaderLoaded = true;
@@ -661,13 +817,22 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     BOOL is27up = false;
     if(@available(iOS 27, *)) { is27up = true; }
     if(is27up && [guestAppInfo[@"segCountMismatch"] boolValue]) {
-        bypass_linkedit_checks(dlopenBlock);
-    } else {
-        dlopenBlock();
+        appError = @"This guest executable has an unsupported Mach-O segment layout.";
+        *path = oldPath;
+        return appError;
     }
+    NSString *hookFailure = LCRequiredHookFailure(@"while preparing the runtime");
+    if (hookFailure) {
+        LCStage(@"required-hook-denied", hookFailure);
+        *path = oldPath;
+        return hookFailure;
+    }
+    LCStage(@"guest-executable-loading", nil);
+    dlopenBlock();
 
     appExecutableHandle = appHandle;
     const char *dlerr = dlerror();
+    LCStage(appHandle ? @"guest-executable-loaded" : @"guest-executable-load-failed", dlerr ? @(dlerr) : nil);
     
     if (!appHandle || (uint64_t)appHandle > 0xf00000000000) {
         if (dlerr) {
@@ -713,6 +878,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         return appError;
     }
     NSLog(@"[LCBootstrap] loaded bundle");
+    LCStage(@"guest-bundle-loaded", nil);
 
     // Find main()
     appMain = getAppEntryPoint(appHandle);
@@ -725,6 +891,17 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 
     // Go!
     NSLog(@"[LCBootstrap] jumping to main %p", appMain);
+    if (isLiveProcess) LCObserveGuestLifecycle();
+    // Global rebinds were applied to the guest executable and its libraries as
+    // they loaded; all of them must have succeeded.
+    NSString *guestHookFailure = LCRequiredHookFailure(@"in the guest's images");
+    if (guestHookFailure) {
+        LCStage(@"required-hook-denied", guestHookFailure);
+        *path = oldPath;
+        return guestHookFailure;
+    }
+    if (isLiveProcess) litehook_set_denied_update_handler(LCRequiredHookDeniedAfterLaunch);
+    LCStage(@"guest-main-called", nil);
     int ret;
     if(!is32bit) {
         argv[0] = (char *)appExecPath;
@@ -738,12 +915,54 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
 
 static void exceptionHandler(NSException *exception) {
     NSString *error = [NSString stringWithFormat:@"%@\nCall stack: %@", exception.reason, exception.callStackSymbols];
+    LCStage(@"uncaught-exception", [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason]);
     if(isLiveProcess) {
         NSExtensionContext *context = [NSClassFromString(@"LiveProcessHandler") extensionContext];
         [context cancelRequestWithError:[NSError errorWithDomain:@"LiveProcess" code:1 userInfo:@{NSLocalizedDescriptionKey: error}]];
     } else {
         [lcUserDefaults setObject:error forKey:@"error"];
     }
+}
+
+// LiveProcess only: hand a launch failure to LiveProcess's terminal path, which
+// reports it to the host and exits. Never returns into libxpc's _xpc_objc_uimain.
+static void LCFailLiveProcessLaunch(NSInteger code, NSString *reason) {
+    Class handler = NSClassFromString(@"LiveProcessHandler");
+    SEL fail = NSSelectorFromString(@"failLaunchWithCode:reason:");
+    if ([handler respondsToSelector:fail]) {
+        ((void (*)(id, SEL, NSInteger, NSString *))objc_msgSend)(handler, fail, code, reason);
+    }
+    exit(1);
+}
+
+// Integrated Store: the Store's own main() runs instead of LiveContainerMain,
+// so the host-side globals the LiveProcess launcher reads are set here. This
+// initialises state only; it never selects or executes a guest in this process.
+BOOL LCPrepareIntegratedHostRuntime(void) {
+    if (![LCSharedUtils isIntegratedZagStore] || ![LCSharedUtils zagRuntimeGuestBundleRoot]) return NO;
+    static BOOL prepared = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *scheme = nil;
+        for (NSDictionary *type in NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"]) {
+            if (![type isKindOfClass:NSDictionary.class]) continue;
+            for (NSString *candidate in type[@"CFBundleURLSchemes"]) {
+                // The install-specific reply scheme, never the shared "feather"/"zagstore".
+                if ([candidate isKindOfClass:NSString.class] && [candidate hasPrefix:@"zagstore-"]) { scheme = candidate; break; }
+            }
+            if (scheme) break;
+        }
+        if (!scheme || !NSBundle.mainBundle.bundleIdentifier) return;
+        lcMainBundle = NSBundle.mainBundle;
+        lcUserDefaults = NSUserDefaults.standardUserDefaults;
+        lcSharedDefaults = LCMakeSharedDefaults();   // Store-private: see LCMakeSharedDefaults
+        lcAppGroupPath = [[NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:[LCSharedUtils appGroupID]] path];
+        lcAppUrlScheme = scheme;
+        isLiveProcess = false;
+        setenv("LC_HOME_PATH", getenv("HOME"), 0);
+        prepared = YES;
+    });
+    return prepared;
 }
 
 int LiveContainerMain(int argc, char *argv[]) {
@@ -756,10 +975,11 @@ int LiveContainerMain(int argc, char *argv[]) {
     isLiveProcess = [lcAppUrlScheme isEqualToString:@"liveprocess"];
     setenv("LC_HOME_PATH", getenv("HOME"), 0);
 
-    NSString *selectedApp = [lcUserDefaults stringForKey:@"selected"];
-    NSString *selectedContainer = [lcUserDefaults stringForKey:@"selectedContainer"];
-    NSString *launchUrl = nil;
-    do {
+    BOOL zagIntegratedRequest = LCSharedUtils.isServingIntegratedZagStore;
+    NSString *selectedApp = zagIntegratedRequest ? zagIntegratedLaunchRequest[@"selected"] : [lcUserDefaults stringForKey:@"selected"];
+    NSString *selectedContainer = zagIntegratedRequest ? zagIntegratedLaunchRequest[@"selectedContainer"] : [lcUserDefaults stringForKey:@"selectedContainer"];
+    NSString *launchUrl = zagIntegratedRequest ? zagIntegratedLaunchRequest[@"launchAppUrlScheme"] : nil;
+    if (!zagIntegratedRequest) do {
         if(selectedApp) {
             launchUrl = [lcUserDefaults stringForKey:@"launchAppUrlScheme"];
             break;
@@ -790,9 +1010,9 @@ int LiveContainerMain(int argc, char *argv[]) {
     }
     
     // we put all files in app group after fixing 0xdead10cc. This call is here in case user upgraded lc with app's data in private Library/SharedDocuments
-    [LCSharedUtils moveSharedAppFolderBack];
+    if (!zagIntegratedRequest) [LCSharedUtils moveSharedAppFolderBack];
     
-    if(lastLaunchDataUUID) {
+    if(lastLaunchDataUUID && !zagIntegratedRequest) {
         NSString* lastLaunchType = [lcUserDefaults objectForKey:@"lastLaunchType"];
         NSString* preferencesTo;
         if([lastLaunchType isEqualToString:@"Shared"]) {
@@ -824,7 +1044,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         sideStoreExist = [NSFileManager.defaultManager fileExistsAtPath:[lcMainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"]];
     }
 
-    if([lcUserDefaults boolForKey:@"LCOpenSideStore"] || [selectedApp isEqualToString:@"builtinSideStore"]) {
+    if(!zagIntegratedRequest && ([lcUserDefaults boolForKey:@"LCOpenSideStore"] || [selectedApp isEqualToString:@"builtinSideStore"])) {
         if(sideStoreExist) {
             isSideStore = true;
         } else {
@@ -835,7 +1055,9 @@ int LiveContainerMain(int argc, char *argv[]) {
     if(selectedApp && !isSideStore && !selectedContainer) {
         selectedContainer = [LCSharedUtils findDefaultContainerWithBundleId:selectedApp];
     }
-    NSString* runningLC = [LCSharedUtils getContainerUsingLCSchemeWithFolderName:selectedContainer];
+    // Integrated requests are authorized by the Store's private registry.
+    // The upstream shared lock file is guest-controlled and not authoritative.
+    NSString* runningLC = zagIntegratedRequest ? nil : [LCSharedUtils getContainerUsingLCSchemeWithFolderName:selectedContainer];
     // if another instance is running, we just switch to that one, these should be called after uiapplication initialized
     // however if the running lc is liveprocess and current lc is livecontainer1 we just continue
     if(selectedApp && runningLC) {
@@ -889,16 +1111,12 @@ int LiveContainerMain(int argc, char *argv[]) {
             lcLaunchURL = launchUrl;
             [lcUserDefaults removeObjectForKey:@"launchAppUrlScheme"];
         }
+        LCStage(@"runtime-selection", [NSString stringWithFormat:@"%@ in container %@", selectedApp, selectedContainer]);
         NSString *appError = invokeAppMain(selectedApp, selectedContainer, argc, argv);
         if (appError) {
             if(isLiveProcess) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    NSExtensionContext *context = [NSClassFromString(@"LiveProcessHandler") extensionContext];
-                    [context cancelRequestWithError:[NSError errorWithDomain:@"LiveProcess" code:1 userInfo:@{NSLocalizedDescriptionKey: appError}]];
-                    exit(1);
-                });
-                // spin and wait for iOS to terminate
-                CFRunLoopRun();
+                // Guest initialisation failed (bundle, signature, dlopen, entry point).
+                LCFailLiveProcessLaunch(1, [@"Guest initialisation failed: " stringByAppendingString:appError]);
             } else {
                 [lcUserDefaults setObject:appError forKey:@"error"];
                 // potentially unrecovable state, exit now
@@ -909,7 +1127,9 @@ int LiveContainerMain(int argc, char *argv[]) {
     
     if(isLiveProcess) {
         NSLog(@"LiveProcess should not launch lcui!");
-        return 0;
+        LCFailLiveProcessLaunch(6, runningLC
+            ? [NSString stringWithFormat:@"The guest container is already in use by %@", runningLC]
+            : @"LiveProcess received no runnable guest selection");
     }
     
     // put back cookies

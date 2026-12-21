@@ -1,4 +1,4 @@
-#import "FoundationPrivate.h"
+#import "../../LiveContainer/FoundationPrivate.h"
 #import "AppSceneViewController.h"
 
 API_AVAILABLE(ios(16.0))
@@ -11,8 +11,10 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) UIView* contentView;
 
 @property(nonatomic) BOOL isMaximized;
+- (void)closeWindow;
 @property(nonatomic) CGFloat scaleRatio;
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC;
+- (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC launchURL:(NSString*)launchURL;
 - (void)minimizeWindow;
 - (void)minimizeWindowPiP;
 - (void)unminimizeWindowPiP;

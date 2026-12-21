@@ -141,7 +141,7 @@ class AppInfoProvider {
 
     public struct Constants {
         // MARK: - Layout & Sizing
-        static let defaultDockWidth: CGFloat = 90.0
+        static var defaultDockWidth: CGFloat { LCSharedUtils.isIntegratedZagStore() ? 66.0 : 90.0 }
         static let minAdaptiveDockWidth: CGFloat = 50.0
         static let minAdaptiveIconSize: CGFloat = 10.0
         static let maxIconSize: CGFloat = 100.0
@@ -165,21 +165,21 @@ class AppInfoProvider {
         // MARK: - Animation & Interaction
         static var dockHiddenOffset: CGFloat {
             get {
-                let ans = LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth")
+                let ans = ZagSharedStorageGuard.dockWidth(LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth"), fallback: 0)
                 if ans != 0 {
                     return ans * 2 / 3
                 } else {
-                    return 50
+                    return LCSharedUtils.isIntegratedZagStore() ? 40 : 50
                 }
             }
         }
         static var hideGestureThreshold: CGFloat {
             get {
-                let ans = LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth")
+                let ans = ZagSharedStorageGuard.dockWidth(LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth"), fallback: 0)
                 if ans != 0 {
                     return ans / 5
                 } else {
-                    return 16
+                    return LCSharedUtils.isIntegratedZagStore() ? 12 : 16
                 }
             }
         }
@@ -201,8 +201,8 @@ class AppInfoProvider {
     
     // Original dock width from user settings (without auto-adjustment)
     private var originalDockWidth: CGFloat {
-        let storedValue = LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth")
-        return storedValue > 0 ? CGFloat(storedValue) : Constants.defaultDockWidth
+        // Finite and in range only: a non-finite width would reach layer geometry.
+        CGFloat(ZagSharedStorageGuard.dockWidth(LCUtils.appGroupUserDefault.double(forKey: "LCDockWidth"), fallback: Double(Constants.defaultDockWidth)))
     }
     
     // Calculate adaptive dock width (auto-adjust when exceeding safe area)
@@ -270,7 +270,45 @@ class AppInfoProvider {
     }
 
     public var keyWindow: UIWindow? {
-        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
+        if isIntegratedHost { return Self.activeKeyWindow() }
+        return (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
+    }
+
+    /// Integrated Zag Store: guest windows are hosted directly in the window
+    /// that shows the Store, never inside SwiftUI's private view hierarchy.
+    /// Standalone LiveContainer hosts keep the upstream behaviour.
+    var isIntegratedHost: Bool { LCSharedUtils.isIntegratedZagStore() }
+
+    /// The key window of the active scene (foreground active first).
+    @objc public static func activeKeyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let ordered = scenes.filter { $0.activationState == .foregroundActive }
+            + scenes.filter { $0.activationState == .foregroundInactive }
+        for scene in ordered {
+            if let key = scene.windows.first(where: { $0.isKeyWindow }) { return key }
+        }
+        for scene in ordered {
+            if let window = scene.windows.first(where: { !$0.isHidden && $0.windowLevel == .normal }) { return window }
+        }
+        return nil
+    }
+
+    /// Integrated Zag Store: (re)attach the guest window host to the active key
+    /// window, sized to it and above the Store's content, with the dock above
+    /// it. The host passes touches through wherever no guest window is, so it
+    /// never blocks the Store while no guest is shown.
+    @objc public func attachWindowHost() {
+        guard isIntegratedHost, let window = keyWindow else { return }
+        if windowHostingView.superview !== window {
+            windowHostingView.removeFromSuperview()
+            window.addSubview(windowHostingView)
+        }
+        windowHostingView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        windowHostingView.frame = window.bounds
+        window.bringSubviewToFront(windowHostingView)
+        if let dock = hostingController?.view, dock.superview === window {
+            window.bringSubviewToFront(dock)
+        }
     }
 
     public var safeAreaInsets: UIEdgeInsets {
@@ -286,7 +324,11 @@ class AppInfoProvider {
     
     override init() {
         super.init()
-        keyWindow!.rootViewController!.view.subviews.first!.addSubview(self.windowHostingView)
+        if isIntegratedHost {
+            attachWindowHost()
+        } else {
+            keyWindow!.rootViewController!.view.subviews.first!.addSubview(self.windowHostingView)
+        }
         setupDockView()
         NotificationCenter.default.addObserver(
             self,
@@ -432,6 +474,10 @@ class AppInfoProvider {
         addRunningAppWithInfo(appInfo, appUUID: appUUID, view: view)
     }
     
+    @objc public func zagSessionChanged() {
+        let snapshot = apps
+        apps = snapshot
+    }
     @objc public func removeRunningApp(_ appUUID: String) {
         guard isDockEnabled() else { return }
         
@@ -593,6 +639,12 @@ class AppInfoProvider {
             return false
         }
 
+        if isIntegratedHost, let window = keyWindow, let targetView = findMultitaskView(in: window, withUUID: uuid) {
+            attachWindowHost()
+            passURLSchemeToView(targetView)
+            animateViewAppearance(targetView, from: center, in: window)
+            return true
+        }
         for window in windowScene.windows {
             if let targetView = findMultitaskView(in: window, withUUID: uuid) {
                 passURLSchemeToView(targetView)
@@ -605,6 +657,7 @@ class AppInfoProvider {
     }
 
     private func passURLSchemeToView(_ view: UIView) {
+        guard !isIntegratedHost else { return }
         if let launchUrl = UserDefaults.standard.string(forKey: "launchAppUrlScheme") {
             UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
             if let decoratedVC = view._viewDelegate() as? DecoratedAppSceneViewController {
@@ -619,7 +672,7 @@ class AppInfoProvider {
         let isMaximized = decoratedVC?.isMaximized ?? false
         
         // when a fullscreen multitask app is brought to front, optionally hide other windows
-        if UserDefaults.lcShared().bool(forKey: "LCMaxOneAppOnStage") && isMaximized {
+        if !isIntegratedHost && UserDefaults.lcShared().bool(forKey: "LCMaxOneAppOnStage") && isMaximized {
             MultitaskDockManager.shared.minimizeAllWindows(except: decoratedVC)
         }
         
@@ -805,6 +858,7 @@ class AppInfoProvider {
     
     // MARK: - Multitask Mode Check
     private func isDockEnabled() -> Bool {
+        if isIntegratedHost { return true }
         let multitaskMode = MultitaskMode(rawValue: LCUtils.appGroupUserDefault.integer(forKey: "LCMultitaskMode")) ?? .virtualWindow
         return multitaskMode == .virtualWindow
     }
@@ -858,7 +912,7 @@ public struct MultitaskDockSwiftView: View {
                 } else {
                     content.background(
                         RoundedRectangle(cornerRadius: 15)
-                            .fill(Color.black.opacity(dockManager.isDockHidden ? 0.3 : 0.7))
+                            .fill(dockManager.isIntegratedHost ? Color(uiColor: .secondarySystemBackground) : Color.black.opacity(dockManager.isDockHidden ? 0.3 : 0.7))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 15)
                                     .stroke(Color.white.opacity(dockManager.isDockHidden ? 0.1 : 0.3), lineWidth: 1)
@@ -1108,11 +1162,13 @@ struct AppIconView: View {
         Group {
             if isLoading && appIcon == nil {
                 LoadingIconView()
-            } else if let icon = appIcon {
+            } else if let icon = appIcon, icon.size.width > 0, icon.size.height > 0 {
                 IconImageView(icon: icon)
             } else {
-                RoundedRectangle(cornerRadius: 16)
-                .fill(Color.gray.opacity(0.3))
+                ZStack {
+                    RoundedRectangle(cornerRadius: 13).fill(Color.gray.opacity(0.3))
+                    Image(systemName: "app.fill").font(.system(size: iconSize * 0.42)).foregroundStyle(.secondary)
+                }
             }
         }
         .frame(width: iconSize, height: iconSize)
@@ -1135,6 +1191,20 @@ struct AppIconView: View {
             }
         )
         .contentShape(Rectangle())
+        .contextMenu {
+            if dockManager.isIntegratedHost {
+                Button {
+                    _ = dockManager.bringMultitaskViewToFront(uuid: app.appUUID)
+                } label: { Label(ZagRuntimeTextBridge.text("Resume"), systemImage: "arrow.up.forward.app") }
+                Button {
+                    (app.view?._viewDelegate() as? DecoratedAppSceneViewController)?.minimizeWindow()
+                } label: { Label(ZagRuntimeTextBridge.text("Minimize"), systemImage: "minus") }
+                Button {
+                    (app.view?._viewDelegate() as? DecoratedAppSceneViewController)?.appSceneVC.zagClose()
+                } label: { Label(ZagRuntimeTextBridge.text("Close App"), systemImage: "xmark") }
+            }
+        }
+        .accessibilityLabel(Text(app.appName))
     }
     
     private func loadAppIcon() {

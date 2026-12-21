@@ -9,15 +9,28 @@
 BOOL isolateAppGroup = NO;
 static NSString *extensionParentContainerPath;
 void* webKitHeader = 0;
+// Where a guest's own App Group requests are redirected. In LiveProcess serving
+// the integrated Zag Store they go into the guest's private data folder by
+// default (<home>/LCAppGroup/<group>) instead of the runtime App Group that every
+// guest can reach. This is a path redirection inside one shared LiveProcess
+// sandbox, not OS-enforced isolation. A profile can opt back into the shared
+// location for compatibility with "ZagSharedAppGroupData" in LCContainerInfo.
+BOOL LCGuestAppGroupDataSeparated(NSDictionary *containerInfo) {
+    if (NSUserDefaults.isLiveProcess && LCSharedUtils.isServingIntegratedZagStore) {
+        return ![containerInfo[@"ZagSharedAppGroupData"] boolValue];
+    }
+    return [containerInfo[@"isolateAppGroup"] boolValue];
+}
+
 void NSFMGuestExtensionHooksInit(NSString *parentContainerPath) {
     extensionParentContainerPath = parentContainerPath;
-    isolateAppGroup = [NSUserDefaults.guestContainerInfo[@"isolateAppGroup"] boolValue];
+    isolateAppGroup = LCGuestAppGroupDataSeparated(NSUserDefaults.guestContainerInfo);
     swizzle(NSFileManager.class, @selector(containerURLForSecurityApplicationGroupIdentifier:), @selector(hook_containerURLForSecurityApplicationGroupIdentifier:));
 }
 
 void NSFMGuestHooksInit(void) {
     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
-    isolateAppGroup = [infoDict[@"isolateAppGroup"] boolValue];
+    isolateAppGroup = LCGuestAppGroupDataSeparated(infoDict);
     swizzle(NSFileManager.class, @selector(containerURLForSecurityApplicationGroupIdentifier:), @selector(hook_containerURLForSecurityApplicationGroupIdentifier:));
     
     /// To fix https://github.com/LiveContainer/LiveContainer/issues/888 i.e. WebKit being unable to save cookie issue, we have to hook -[NSFileManager createDirectoryAtPath:withIntermediateDirectories:attributes:error:] so that WebKit still creates bookmark for the symlinked lc's cookies folder, which is resolved by the kernel to the app's cookies folder

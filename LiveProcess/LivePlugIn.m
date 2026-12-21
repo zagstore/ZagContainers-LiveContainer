@@ -24,6 +24,25 @@
 static NSDictionary *retrievedAppInfo;
 static xpc_connection_t hostConnection;
 
+static BOOL LCIsLaunchPropertyList(id value, NSUInteger depth) {
+    if (depth > 24) return NO;
+    if ([value isKindOfClass:NSString.class] || [value isKindOfClass:NSNumber.class] || [value isKindOfClass:NSDate.class]) return YES;
+    if ([value isKindOfClass:NSData.class]) return [value length] <= 8 * 1024 * 1024;
+    if ([value isKindOfClass:NSArray.class]) {
+        if ([value count] > 4096) return NO;
+        for (id child in value) if (!LCIsLaunchPropertyList(child, depth + 1)) return NO;
+        return YES;
+    }
+    if ([value isKindOfClass:NSDictionary.class]) {
+        if ([value count] > 4096) return NO;
+        for (id key in value) {
+            if (![key isKindOfClass:NSString.class] || !LCIsLaunchPropertyList(value[key], depth + 1)) return NO;
+        }
+        return YES;
+    }
+    return NO;
+}
+
 + (NSDictionary *)retrievedAppInfo {
     return retrievedAppInfo;
 }
@@ -71,11 +90,12 @@ static xpc_connection_t hostConnection;
         xpc_dictionary_set_int64(request, "cmd", LCLivePlugInCommandConnect);
         xpc_object_t reply = nil;
         int error = xpc_pipe_routine(pipe, request, &reply);
-        if (!error && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
+        if (!error && reply && xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_count(reply) == 1) {
             audit_token_t audit = {{0}};
             xpc_dictionary_get_audit_token(reply, &audit);
             xpc_object_t endpoint = xpc_dictionary_get_value(reply, "listener");
-            if ((pid_t)audit.val[5] == expectedHostPID && endpoint && xpc_get_type(endpoint) == XPC_TYPE_ENDPOINT) {
+            if ((pid_t)audit.val[5] == expectedHostPID && xpc_dictionary_get_count(reply) == 1 &&
+                endpoint && xpc_get_type(endpoint) == XPC_TYPE_ENDPOINT) {
                 listenerEndpoint = endpoint;
             }
         }
@@ -104,10 +124,11 @@ static xpc_connection_t hostConnection;
     __block NSDictionary *configuration;
     xpc_connection_send_message_with_reply(connection, message, queue, ^(xpc_object_t reply) {
         if (!acceptingConfiguration) return;
-        if (LCXPCConnectionGetPID(connection) == expectedHostPID && xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
+        if (LCXPCConnectionGetPID(connection) == expectedHostPID && xpc_get_type(reply) == XPC_TYPE_DICTIONARY &&
+            xpc_dictionary_get_count(reply) == 1) {
             size_t length = 0;
             const void *bytes = xpc_dictionary_get_data(reply, "payload", &length);
-            if (bytes && length) {
+            if (bytes && length && length <= 16 * 1024 * 1024) {
                 NSData *data = [NSData dataWithBytes:bytes length:length];
                 NSError* err;
                 
@@ -124,7 +145,7 @@ static xpc_connection_t hostConnection;
                                                                             fromData:data
                                                                                error:&err];
                 
-                if ([payload isKindOfClass:NSDictionary.class]) {
+                if ([payload isKindOfClass:NSDictionary.class] && LCIsLaunchPropertyList(payload, 0)) {
                     configuration = payload;
                 }
             }
@@ -152,6 +173,7 @@ static xpc_connection_t hostConnection;
     return nil;
 }
 
+
 @end
 
 extern NSString *LCRunGuestExtension(NSDictionary *request, int argc, char *argv[], char *envp[], char *apple[]);
@@ -162,6 +184,7 @@ int LivePlugInMain(int argc, char *argv[], char *envp[], char *apple[]) {
         [LivePlugInHandler reportLivePlugInError:configError];
         return 1;
     }
+
 
     NSDictionary *appInfo = LivePlugInHandler.retrievedAppInfo;
 

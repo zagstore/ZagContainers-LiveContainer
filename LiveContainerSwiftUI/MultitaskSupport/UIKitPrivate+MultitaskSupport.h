@@ -6,7 +6,7 @@
 //
 
 #import <UIKit/UIKit.h>
-#import "UIKitPrivate.h"
+#import "../../LiveContainer/UIKitPrivate.h"
 
 extern const UIApplication *UIApp;
 

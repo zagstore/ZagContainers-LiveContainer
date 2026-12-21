@@ -163,7 +163,7 @@ struct LCJITLessDiagnoseView : View {
     @State var loaded = false
     @State var appGroupId = "Unknown"
     @State var appGroupIdColor : Color = .gray
-    @State var store : Store = .SideStore
+    @State var store : LCStoreKind = .sideStore
     @State var certificateDataFound = false
     @State var certificatePasswordFound = false
     @State var appGroupAccessible = false
@@ -211,10 +211,10 @@ struct LCJITLessDiagnoseView : View {
                     HStack {
                         Text("lc.jitlessDiag.store".loc)
                         Spacer()
-                        if store == .AltStore {
+                        if store == .altStore {
                             Text("AltStore")
                                 .foregroundStyle(.gray)
-                        } else if store == .SideStore {
+                        } else if store == .sideStore {
                             Text("SideStore")
                                 .foregroundStyle(.gray)
                         } else if store == .ADP {
@@ -377,7 +377,7 @@ struct LCJITLessDiagnoseView : View {
         appGroupAccessible = LCSharedUtils.appGroupPath() != nil
         certificateDataFound = LCUtils.certificateData() != nil
         certificatePasswordFound = LCSharedUtils.certificatePassword() != nil
-        if let lastUpdateDate = LCUtils.appGroupUserDefault.object(forKey: "LCCertificateUpdateDate") as? Date {
+        if let lastUpdateDate = UserDefaults.standard.object(forKey: "LCCertificateUpdateDate") as? Date {
             let formatter1 = DateFormatter()
             formatter1.dateStyle = .short
             formatter1.timeStyle = .medium

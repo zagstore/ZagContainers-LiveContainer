@@ -236,6 +236,7 @@ class MultitaskRelaunchManager: NSObject {
     private static let pendingLock = NSLock()
     
     static func scheduleRelaunchIfNeeded(bundleId: String, dataUUID: String, isManualTermination: Bool) {
+        guard !LCSharedUtils.isIntegratedZagStore() else { return }
         let defaults = LCUtils.appGroupUserDefault
         let multitaskMode = MultitaskMode(rawValue: defaults.integer(forKey: "LCMultitaskMode")) ?? .virtualWindow
         guard defaults.bool(forKey: "LCSkipTerminatedScreen"),

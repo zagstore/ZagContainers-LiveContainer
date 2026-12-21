@@ -325,9 +325,9 @@ struct LCAppSettingsView: View {
             if SharedModel.isPhone {
                 Section {
                     Picker(selection: $model.uiOrientationLock) {
-                        Text("lc.common.disabled".loc).tag(LCOrientationLock.Disabled)
-                        Text("lc.apppSettings.orientationLock.landscape".loc).tag(LCOrientationLock.Landscape)
-                        Text("lc.apppSettings.orientationLock.portrait".loc).tag(LCOrientationLock.Portrait)
+                        Text("lc.common.disabled".loc).tag(LCOrientationLock.disabled)
+                        Text("lc.apppSettings.orientationLock.landscape".loc).tag(LCOrientationLock.landscape)
+                        Text("lc.apppSettings.orientationLock.portrait".loc).tag(LCOrientationLock.portrait)
                     } label: {
                         Text("lc.apppSettings.orientationLock".loc)
                     }

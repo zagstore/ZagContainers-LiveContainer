@@ -7,27 +7,42 @@
 #import "VirtualWindowsHostView.h"
 #import "../../LiveContainer/Localization.h"
 #import "utils.h"
+#import "../../LiveContainer/LCSharedUtils.h"
+#import <math.h>
 
-@interface DecoratedAppSceneViewController()
+@interface DecoratedAppSceneViewController() <UIGestureRecognizerDelegate>
 @property(nonatomic) NSArray* activatedVerticalConstraints;
 @property(nonatomic) NSString* dataUUID;
 @property(nonatomic) int pid;
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
+@property(nonatomic) UIButton *zagMaximizeControl;
 @property(nonatomic) bool isAppTerminationRequested;
 @end
 
 @implementation DecoratedAppSceneViewController
 - (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC {
+    return [self initWindowName:windowName bundleId:bundleId dataUUID:dataUUID rootVC:rootVC launchURL:nil];
+}
+- (instancetype)initWindowName:(NSString*)windowName bundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID rootVC:(UIViewController*)rootVC launchURL:(NSString*)launchURL {
     self = [super initWithNibName:nil bundle:nil];
     self.view = [[UIStackView alloc] initWithFrame:self.view.frame];
     [MultitaskDockManager.shared.windowHostingView addSubview:self.view];
     [rootVC addChildViewController:self];
+    // Integrated Zag Store: put the host in the active key window, above the Store.
+    [MultitaskDockManager.shared attachWindowHost];
     
     _dataUUID = dataUUID;
     _scaleRatio = 1.0;
-    _isMaximized = [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
-    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self];
+    _isMaximized = LCSharedUtils.isIntegratedZagStore
+        ? [NSUserDefaults.standardUserDefaults boolForKey:@"ZagStore.containersFullScreen"]
+        : [NSUserDefaults.lcUserDefaults boolForKey:@"LCLaunchMultitaskMaximized"];
+    if (LCSharedUtils.isIntegratedZagStore && dataUUID.length && [[NSUUID alloc] initWithUUIDString:dataUUID]) {
+        NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:[@"ZagStore.containerWindowMode." stringByAppendingString:dataUUID]];
+        if ([mode isEqualToString:@"full"]) _isMaximized = YES;
+        else if ([mode isEqualToString:@"floating"] || [mode isEqualToString:@"compact"]) _isMaximized = NO;
+    }
+    _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self launchURL:launchURL];
     self.title = windowName;
     [self setupDecoratedView];
     
@@ -52,6 +67,7 @@
 
     __weak typeof(self) weakSelf = self;
     [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
+        if (LCSharedUtils.isIntegratedZagStore) return [weakSelf zagWindowMenu];
         if(!weakSelf.appSceneVC.isAppRunning) {
             return [UIMenu menuWithTitle:NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil) children:@[]];
         } else {
@@ -80,7 +96,32 @@
     closeButton.tintColor = [UIColor systemRedColor];
     
     NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton];
-    if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        // One deliberately measured public UIKit control, rather than three
+        // bar items that compete for the title's width and glass margins.
+        // Zag window chrome uses neutral, uncircled glyphs in a single capsule.
+        UIButton *minimize = [self zagWindowButtonWithImage:[self zagChromeImage:@"minus"] tint:UIColor.labelColor
+                                                  selector:@selector(minimizeWindow) label:@"Minimize"];
+        self.zagMaximizeControl = [self zagWindowButtonWithImage:[self zagChromeImage:(_isMaximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] tint:UIColor.labelColor
+                                                       selector:@selector(maximizeWindow) label:(_isMaximized ? @"Restore Window" : @"Full Screen")];
+        UIButton *close = [self zagWindowButtonWithImage:[self zagChromeImage:@"xmark"] tint:UIColor.labelColor
+                                               selector:@selector(zagCloseWindow) label:@"Close"];
+        UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[minimize, self.zagMaximizeControl, close]];
+        controls.axis = UILayoutConstraintAxisHorizontal;
+        controls.distribution = UIStackViewDistributionFillEqually;
+        controls.alignment = UIStackViewAlignmentFill;
+        controls.spacing = 0;
+        controls.frame = CGRectMake(0, 0, 132, 44);
+        controls.backgroundColor = UIColor.secondarySystemFillColor;
+        controls.layer.cornerRadius = 22;
+        controls.layer.cornerCurve = kCACornerCurveContinuous;
+        controls.clipsToBounds = YES;
+        [controls.widthAnchor constraintEqualToConstant:132].active = YES;
+        [controls.heightAnchor constraintEqualToConstant:44].active = YES;
+        [controls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        barButtonItems = @[[[UIBarButtonItem alloc] initWithCustomView:controls]];
+    }
+    if(!LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
         self.navigationItem.leftBarButtonItems = barButtonItems;
     } else {
@@ -94,6 +135,65 @@
     return self;
 }
 
+// Frames of the integrated window are host-local, never raw screen coordinates.
+- (CGRect)zagAvailableFrame {
+    UIView *host = self.view.superview;
+    UIWindow *window = self.view.window;
+    CGRect bounds = host ? host.bounds : (window ? window.bounds : UIScreen.mainScreen.bounds);
+    UIEdgeInsets insets = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    CGRect safe = UIEdgeInsetsInsetRect(bounds, insets);
+    if (CGRectIsEmpty(safe) || CGRectIsNull(safe)) return bounds;
+    return safe;
+}
+
+- (CGRect)zagClampedFrame:(CGRect)candidate {
+    CGRect safe = [self zagAvailableFrame];
+    CGFloat width = CGRectGetWidth(safe);
+    CGFloat height = CGRectGetHeight(safe);
+    if (width <= 0 || height <= 0) return safe;
+    CGFloat w = isfinite(candidate.size.width) ? candidate.size.width : width;
+    CGFloat h = isfinite(candidate.size.height) ? candidate.size.height : height;
+    w = MIN(width, MAX(MIN(300.0, width), w));
+    h = MIN(height, MAX(MIN(240.0, height), h));
+    CGFloat x = isfinite(candidate.origin.x) ? candidate.origin.x : CGRectGetMinX(safe);
+    CGFloat y = isfinite(candidate.origin.y) ? candidate.origin.y : CGRectGetMinY(safe);
+    x = MAX(CGRectGetMinX(safe), MIN(CGRectGetMaxX(safe) - w, x));
+    y = MAX(CGRectGetMinY(safe), MIN(CGRectGetMaxY(safe) - h, y));
+    return CGRectMake(x, y, w, h);
+}
+
+- (CGRect)zagInitialWindowFrame {
+    CGRect safe = [self zagAvailableFrame];
+    BOOL tablet = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    CGFloat w = CGRectGetWidth(safe) * (tablet ? 0.72 : 0.96);
+    CGFloat h = CGRectGetHeight(safe) * (tablet ? 0.80 : 0.91);
+    if (self.dataUUID.length && [[NSUUID alloc] initWithUUIDString:self.dataUUID] &&
+        [[NSUserDefaults.standardUserDefaults stringForKey:[@"ZagStore.containerWindowMode." stringByAppendingString:self.dataUUID]] isEqualToString:@"compact"]) {
+        w = CGRectGetWidth(safe) * (tablet ? 0.50 : 0.82);
+        h = CGRectGetHeight(safe) * 0.65;
+    }
+    return [self zagClampedFrame:CGRectMake(CGRectGetMidX(safe) - w / 2,
+                                           CGRectGetMidY(safe) - h / 2, w, h)];
+}
+
+- (UIImage *)zagChromeImage:(NSString *)name {
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
+    return [[UIImage systemImageNamed:name] imageWithConfiguration:config];
+}
+
+- (UIButton *)zagWindowButtonWithImage:(UIImage *)image tint:(UIColor *)tint
+                             selector:(SEL)selector label:(NSString *)label {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setImage:image forState:UIControlStateNormal];
+    button.tintColor = tint;
+    button.backgroundColor = UIColor.clearColor;
+    button.exclusiveTouch = YES;
+    button.accessibilityLabel = NSLocalizedString(label, nil);
+    [button addTarget:self action:selector forControlEvents:UIControlEventTouchUpInside];
+    [button.widthAnchor constraintEqualToConstant:44].active = YES;
+    return button;
+}
+
 - (void)setupDecoratedView {
     CGFloat navBarHeight = 44;
     BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIApp.statusBarOrientation);
@@ -101,7 +201,18 @@
     CGPoint rootViewCenter = self.view.superview.center;
     frame.origin = CGPointMake(rootViewCenter.x - frame.size.width / 2, rootViewCenter.y - frame.size.height / 2);
     
-    if(_isMaximized) {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        frame = [self zagInitialWindowFrame];
+        CGRect safe = [self zagAvailableFrame];
+        if (_isMaximized && CGRectGetWidth(safe) > 0 && CGRectGetHeight(safe) > 0) {
+            self.originalFrame = CGRectMake((frame.origin.x - safe.origin.x) / safe.size.width,
+                                            (frame.origin.y - safe.origin.y) / safe.size.height,
+                                            frame.size.width, frame.size.height);
+            self.view.frame = safe;
+        } else {
+            self.view.frame = frame;
+        }
+    } else if(_isMaximized) {
         CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
         // save origin as normalized coordinates
         frame.origin.x /= maxFrame.size.width;
@@ -131,7 +242,7 @@
     CGRect contentFrame = CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height - navBarHeight);
     UIView *fixedPositionContentView = [[UIView alloc] initWithFrame:contentFrame];
     self.contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
+    if(!LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         [self.view insertArrangedSubview:fixedPositionContentView atIndex:0];
     } else {
         [self.view addArrangedSubview:fixedPositionContentView];
@@ -146,6 +257,10 @@
     UIPanGestureRecognizer *moveGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(moveWindow:)];
     moveGesture.minimumNumberOfTouches = 1;
     moveGesture.maximumNumberOfTouches = 1;
+    if (LCSharedUtils.isIntegratedZagStore) {
+        moveGesture.delegate = self;
+        moveGesture.cancelsTouchesInView = NO;
+    }
     [self.navigationBar addGestureRecognizer:moveGesture];
 
     // Resize handle (idea stolen from Notes debugging window)
@@ -154,6 +269,7 @@
     resizeGesture.maximumNumberOfTouches = 1;
     self.resizeHandle = [[ResizeHandleView alloc] initWithFrame:CGRectMake(self.view.frame.size.width - navBarHeight, self.view.frame.size.height - navBarHeight, navBarHeight, navBarHeight)];
     self.resizeHandle.alpha = _isMaximized ? 0.0 : 1.0;
+    if (LCSharedUtils.isIntegratedZagStore) self.resizeHandle.userInteractionEnabled = !_isMaximized;
     [self.resizeHandle addGestureRecognizer:resizeGesture];
     [self.view addSubview:self.resizeHandle];
     
@@ -220,7 +336,12 @@
 }
 
 - (void)scaleSliderChanged:(_UIPrototypingMenuSlider *)slider {
-    self.scaleRatio = slider.value;
+    [self zagSetScale:slider.value];
+}
+
+- (void)zagSetScale:(CGFloat)scale {
+    if (!isfinite(scale)) return;
+    self.scaleRatio = MAX(0.5, MIN(2.0, scale));
     self.appSceneVC.scaleRatio = _scaleRatio;
     if(self.appSceneVC.usesHostingControllerAPI) {
         self.appSceneVC.contentView.transform = CGAffineTransformMakeScale(_scaleRatio, _scaleRatio);
@@ -229,7 +350,10 @@
     }
     __weak typeof(self) weakSelf = self;
     [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
-        if(weakSelf.isMaximized) {
+        if (LCSharedUtils.isIntegratedZagStore) {
+            settings.peripheryInsets = UIEdgeInsetsZero;
+            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+        } else if(weakSelf.isMaximized) {
             [weakSelf updateMaximizedSafeAreaWithSettings:settings];
         } else {
             // it seems some apps don't honor these settings so we don't cover the top of the app
@@ -237,6 +361,83 @@
             settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
         }
     }];
+}
+
+- (void)zagCloseWindow {
+    [self.appSceneVC zagClose];
+}
+- (void)zagApplyWindowPreset:(NSInteger)preset {
+    if (!self.view.superview || self.isAppTerminationRequested) return;
+    CGRect safe = [self zagAvailableFrame];
+    if (CGRectIsEmpty(safe) || CGRectIsNull(safe)) return;
+    if (preset == 0) {
+        if (!self.isMaximized) [self zagToggleMaximized];
+        return;
+    }
+    CGRect frame = safe;
+    if (preset == 1) {
+        frame.size.width *= 0.85; frame.size.height *= 0.65;
+        frame.origin.x = CGRectGetMidX(safe) - frame.size.width / 2;
+        frame.origin.y = CGRectGetMidY(safe) - frame.size.height / 2;
+    } else if (preset == 2 || preset == 3) {
+        // Landscape/tablet: left and right; narrow phone: top and bottom.
+        if (safe.size.width >= 650) {
+            frame.size.width /= 2;
+            if (preset == 3) frame.origin.x += frame.size.width;
+        } else {
+            frame.size.height /= 2;
+            if (preset == 3) frame.origin.y += frame.size.height;
+        }
+    } else {
+        frame = [self zagInitialWindowFrame];
+    }
+    self.isMaximized = NO;
+    self.view.frame = [self zagClampedFrame:frame];
+    self.view.layer.borderWidth = 1;
+    self.resizeHandle.alpha = 1;
+    self.resizeHandle.userInteractionEnabled = YES;
+    [self.view layoutIfNeeded];
+    [self updateOriginalFrame];
+    [self.zagMaximizeControl setImage:[self zagChromeImage:@"arrow.up.left.and.arrow.down.right"] forState:UIControlStateNormal];
+    self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Full Screen", nil);
+    self.appSceneVC.shouldSkipDebounceOnce = YES;
+    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
+        settings.peripheryInsets = UIEdgeInsetsZero;
+        settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+    }];
+}
+
+- (UIMenu *)zagWindowMenu {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *windows = [NSMutableArray array];
+    BOOL wide = [self zagAvailableFrame].size.width >= 650;
+    NSArray *titles = @[@"Full Screen", @"Compact", wide ? @"Left Side" : @"Top Half",
+                         wide ? @"Right Side" : @"Bottom Half", @"Reset Window"];
+    NSArray *icons = @[@"arrow.up.left.and.arrow.down.right", @"rectangle.inset.filled",
+                       wide ? @"rectangle.lefthalf.filled" : @"rectangle.tophalf.filled",
+                       wide ? @"rectangle.righthalf.filled" : @"rectangle.bottomhalf.filled", @"arrow.counterclockwise"];
+    for (NSInteger i = 0; i < titles.count; i++) {
+        [windows addObject:[UIAction actionWithTitle:NSLocalizedString(titles[i], nil)
+            image:[UIImage systemImageNamed:icons[i]] identifier:nil handler:^(UIAction *a) {
+                [weakSelf zagApplyWindowPreset:i];
+            }]];
+    }
+    NSMutableArray<UIMenuElement *> *scales = [NSMutableArray array];
+    for (NSNumber *n in @[@0.75, @1.0, @1.25, @1.5]) {
+        UIAction *action = [UIAction actionWithTitle:[NSString stringWithFormat:@"%.0f%%", n.doubleValue * 100]
+            image:nil identifier:nil handler:^(UIAction *a) { [weakSelf zagSetScale:n.doubleValue]; }];
+        action.state = fabs(self.scaleRatio - n.doubleValue) < 0.001 ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [scales addObject:action];
+    }
+    UIMenu *layout = [UIMenu menuWithTitle:NSLocalizedString(@"Window Size", nil) image:[UIImage systemImageNamed:@"macwindow"]
+        identifier:nil options:0 children:windows];
+    UIMenu *zoom = [UIMenu menuWithTitle:NSLocalizedString(@"Content Scale", nil) image:[UIImage systemImageNamed:@"text.magnifyingglass"]
+        identifier:nil options:0 children:scales];
+    UIAction *minimize = [UIAction actionWithTitle:NSLocalizedString(@"Minimize", nil) image:[UIImage systemImageNamed:@"minus"]
+        identifier:nil handler:^(UIAction *a) { [weakSelf minimizeWindow]; }];
+    UIAction *close = [UIAction actionWithTitle:NSLocalizedString(@"Close App", nil) image:[UIImage systemImageNamed:@"xmark"]
+        identifier:nil handler:^(UIAction *a) { [weakSelf.appSceneVC zagClose]; }];
+    return [UIMenu menuWithTitle:@"" children:@[layout, zoom, minimize, close]];
 }
 
 - (void)closeWindow {
@@ -276,7 +477,62 @@
     } completion:nil];
 }
 
+// The gesture on the title bar is for moving the window, not its controls.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    for (UIView *v = touch.view; v && v != self.navigationBar; v = v.superview) {
+        if ([v isKindOfClass:UIControl.class]) return NO;
+    }
+    return YES;
+}
+
+// The host geometry is applied even if the guest cannot update scene settings
+// yet (e.g. a starting process or a deferred hosting-controller update).
+- (void)zagToggleMaximized {
+    if (self.isAppTerminationRequested || !self.view.superview) return;
+    CGRect safe = [self zagAvailableFrame];
+    if (CGRectIsEmpty(safe) || CGRectIsNull(safe)) return;
+    BOOL expanding = !self.isMaximized;
+    CGRect target;
+    if (expanding) {
+        [self updateOriginalFrame];
+        target = safe;
+    } else {
+        CGRect frame = self.originalFrame;
+        if (CGRectIsEmpty(frame) || !isfinite(frame.size.width) || !isfinite(frame.size.height)) {
+            target = [self zagInitialWindowFrame];
+        } else {
+            target = [self zagClampedFrame:CGRectMake(safe.origin.x + frame.origin.x * safe.size.width,
+                safe.origin.y + frame.origin.y * safe.size.height, frame.size.width, frame.size.height)];
+        }
+    }
+    self.isMaximized = expanding;
+    // Direct host-owned view resize, not a side effect of a guest callback.
+    // No nested animations or animation-completion state changes.
+    [UIView performWithoutAnimation:^{
+        self.view.frame = target;
+        self.view.layer.borderWidth = expanding ? 0 : 1;
+        self.resizeHandle.alpha = expanding ? 0 : 1;
+        self.resizeHandle.userInteractionEnabled = !expanding;
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+    }];
+    if (!expanding) [self updateOriginalFrame];
+    [self.zagMaximizeControl setImage:[self zagChromeImage:(expanding ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] forState:UIControlStateNormal];
+    self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(expanding ? @"Restore Window" : @"Full Screen", nil);
+    // Use the actual, newly laid-out guest view dimensions in the existing
+    // scene resize pipeline. Leave host geometry untouched by this callback.
+    self.appSceneVC.shouldSkipDebounceOnce = YES;
+    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
+        settings.peripheryInsets = UIEdgeInsetsZero;
+        settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+    }];
+}
+
 - (void)maximizeWindow {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        [self zagToggleMaximized];
+        return;
+    }
     void (^updateSettingsBlock)(UIMutableApplicationSceneSettings *settings);
     
     [self.view layoutIfNeeded];
@@ -286,6 +542,14 @@
         };
         CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
         CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width, self.originalFrame.origin.y * maxFrame.size.height, self.originalFrame.size.width, self.originalFrame.size.height);
+        if (LCSharedUtils.isIntegratedZagStore) {
+            CGRect safe = [self zagAvailableFrame];
+            newFrame = [self zagClampedFrame:CGRectMake(safe.origin.x + self.originalFrame.origin.x * safe.size.width,
+                                                       safe.origin.y + self.originalFrame.origin.y * safe.size.height,
+                                                       self.originalFrame.size.width, self.originalFrame.size.height)];
+            self.isMaximized = NO;
+            [self updateVerticalConstraints];
+        }
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
             self.view.frame = newFrame;
             self.view.layer.borderWidth = 1;
@@ -299,6 +563,8 @@
             UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
             UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
+            [self.zagMaximizeControl setImage:self.maximizeButton.image forState:UIControlStateNormal];
+            self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Full Screen", nil);
         }];
     } else {
         updateSettingsBlock = ^(UIMutableApplicationSceneSettings *settings) {
@@ -319,13 +585,16 @@
             UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
             UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
+            [self.zagMaximizeControl setImage:self.maximizeButton.image forState:UIControlStateNormal];
+            self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Restore Window", nil);
         }];
     }
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
-    BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
+    BOOL skipTerminationScreen = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
+    if (LCSharedUtils.isIntegratedZagStore) [MultitaskDockManager.shared removeRunningApp:self.dataUUID];
     if(isManual || skipTerminationScreen) {
         
         MultitaskDockManager *dock = [MultitaskDockManager shared];
@@ -356,17 +625,39 @@
     dispatch_async(dispatch_get_main_queue(), ^{
         if(error) {
             [vc appTerminationCleanUp];
+            // Report the failure to the awaiting launcher so it does not hang.
+            if (self.pidAvailableHandler) {
+                void (^handler)(NSNumber *, NSError *) = self.pidAvailableHandler;
+                self.pidAvailableHandler = nil;
+                handler(nil, error);
+            }
+            // This view may already be leaving its window during cleanup:
+            // present from whatever is frontmost so the reason stays visible.
+            UIViewController *presenter = self.view.window ? self : nil;
+            if (!presenter) {
+                for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                    if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                    for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                        if (window.isKeyWindow) presenter = window.rootViewController;
+                    }
+                }
+                while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) presenter = presenter.presentedViewController;
+            }
+            if (!presenter) return;
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"lc.common.error".loc message:error.localizedDescription preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.ok".loc style:UIAlertActionStyleCancel handler:nil]];
             [alert addAction:[UIAlertAction actionWithTitle:@"lc.common.copy".loc style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
                 UIPasteboard.generalPasteboard.string = error.localizedDescription;
             }]];
-            [self presentViewController:alert animated:YES completion:nil];
+            [presenter presentViewController:alert animated:YES completion:nil];
         } else {
             self.pid = vc.pid;
             [self updateOriginalFrame];
             if (self.pidAvailableHandler) {
-                self.pidAvailableHandler(@(self.pid), nil);
+                // One-shot: it resumes a Swift continuation.
+                void (^handler)(NSNumber *, NSError *) = self.pidAvailableHandler;
+                self.pidAvailableHandler = nil;
+                handler(@(self.pid), nil);
             }
         }
     });
@@ -378,6 +669,34 @@
 }
 
 - (void)appSceneVC:(AppSceneViewController*)vc didUpdateFromSettings:(UIMutableApplicationSceneSettings *)baseSettings transitionContext:(id)newContext lifecycleActionType:(uint32_t)actionType {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        // Refit on orientation/scene changes using the current host bounds.
+        // Do not restore an obsolete floating frame during a guest callback.
+        CGRect target = self.isMaximized ? [self zagAvailableFrame] : [self zagClampedFrame:self.view.frame];
+        if (!CGRectIsEmpty(target) && !CGRectEqualToRect(self.view.frame, target)) {
+            self.view.frame = target;
+        }
+        [self.view layoutIfNeeded];
+        [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
+            settings.interfaceOrientation = baseSettings.interfaceOrientation;
+            settings.deviceOrientation = baseSettings.deviceOrientation;
+            settings.foreground = YES;
+            settings.peripheryInsets = UIEdgeInsetsZero;
+            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+            CGSize size = self.appSceneVC.view.bounds.size;
+            if (!self.appSceneVC.usesHostingControllerAPI && self.scaleRatio > 0) {
+                size.width /= self.scaleRatio;
+                size.height /= self.scaleRatio;
+            }
+            if (UIInterfaceOrientationIsLandscape(settings.interfaceOrientation)) {
+                settings.frame = CGRectMake(0, 0, size.height, size.width);
+            } else {
+                settings.frame = CGRectMake(0, 0, size.width, size.height);
+            }
+        }];
+        return;
+    }
     [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
         settings.userInterfaceStyle = baseSettings.userInterfaceStyle;
         settings.interfaceOrientation = baseSettings.interfaceOrientation;
@@ -400,7 +719,7 @@
 }
 
 - (void)adjustNavigationBarButtonSpacingWithNegativeSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
-    if (!self.navigationBar) return;
+    if (!self.navigationBar || LCSharedUtils.isIntegratedZagStore) return;
     [self findAndAdjustButtonBarStackView:self.navigationBar withSpacing:spacing rightMargin:margin];
 }
 
@@ -450,9 +769,18 @@
         [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
         
         if(_isMaximized) {
-            [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-                [self updateMaximizedFrameWithSettings:settings];
-            }];
+            if (LCSharedUtils.isIntegratedZagStore) {
+                self.view.frame = [self zagAvailableFrame];
+                [self.view layoutIfNeeded];
+                [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
+                    settings.peripheryInsets = UIEdgeInsetsZero;
+                    settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+                }];
+            } else {
+                [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+                    [self updateMaximizedFrameWithSettings:settings];
+                }];
+            }
         }
         [self.view layoutIfNeeded];
     }];
@@ -464,7 +792,14 @@
     CGPoint point = [sender translationInView:self.view];
     [sender setTranslation:CGPointZero inView:self.view];
 
-    self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
+    if (LCSharedUtils.isIntegratedZagStore) {
+        CGRect frame = self.view.frame;
+        frame.origin.x += point.x;
+        frame.origin.y += point.y;
+        self.view.frame = [self zagClampedFrame:frame];
+    } else {
+        self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
+    }
     [self updateOriginalFrame];
 }
 
@@ -477,7 +812,7 @@
     CGRect frame = self.view.frame;
     frame.size.width = MAX(50, frame.size.width + point.x);
     frame.size.height = MAX(50, frame.size.height + point.y);
-    self.view.frame = frame;
+    self.view.frame = LCSharedUtils.isIntegratedZagStore ? [self zagClampedFrame:frame] : frame;
     [self updateOriginalFrame];
 }
 
@@ -490,14 +825,14 @@
 - (void)updateVerticalConstraints {
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
-        BOOL bottomWindowBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
-        BOOL hideWindowBar = MultitaskDockManager.shared.isCollapsed && self.isMaximized;
+        BOOL bottomWindowBar = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
+        BOOL hideWindowBar = !LCSharedUtils.isIntegratedZagStore && MultitaskDockManager.shared.isCollapsed && self.isMaximized;
         CGFloat navBarHeight = hideWindowBar ? 0 : 44;
         self.navigationBar.alpha = hideWindowBar ? 0 : 1;
         self.navigationBar.hidden = hideWindowBar;
         
         // Update safe area insets
-        if(self.isMaximized) {
+        if(self.isMaximized && !LCSharedUtils.isIntegratedZagStore) {
             self.appSceneVC.shouldSkipDebounceOnce = YES;
             __weak typeof(self) weakSelf = self;
             [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
@@ -526,7 +861,7 @@
 }
 
 - (UIEdgeInsets)updateMaximizedSafeAreaWithSettings:(UIMutableApplicationSceneSettings *)settings {
-    BOOL bottomWindowBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
+    BOOL bottomWindowBar = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
     UIEdgeInsets safeAreaInsets = self.view.window.safeAreaInsets;
     if(self.navigationBar.hidden) {
         settings.peripheryInsets = safeAreaInsets;
@@ -559,11 +894,28 @@
 }
 
 - (void)updateMaximizedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        // Guest content and controls already fit inside the host safe area.
+        settings.peripheryInsets = UIEdgeInsetsZero;
+        settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+        self.view.frame = [self zagAvailableFrame];
+        return;
+    }
     CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, [self updateMaximizedSafeAreaWithSettings:settings]);
     self.view.frame = maxFrame;
 }
 
 - (void)updateWindowedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        CGRect safe = [self zagAvailableFrame];
+        settings.peripheryInsets = UIEdgeInsetsZero;
+        settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+        CGRect candidate = CGRectMake(safe.origin.x + self.originalFrame.origin.x * safe.size.width,
+                                      safe.origin.y + self.originalFrame.origin.y * safe.size.height,
+                                      self.originalFrame.size.width, self.originalFrame.size.height);
+        self.view.frame = [self zagClampedFrame:candidate];
+        return;
+    }
     UIEdgeInsets safeAreaInsets = self.view.window.safeAreaInsets;
     CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, safeAreaInsets);
     settings.peripheryInsets = UIEdgeInsetsZero;
@@ -584,6 +936,15 @@
 
 - (void)updateOriginalFrame {
     if(_isMaximized) return;
+    if (LCSharedUtils.isIntegratedZagStore) {
+        CGRect safe = [self zagAvailableFrame];
+        if (safe.size.width <= 0 || safe.size.height <= 0) return;
+        CGRect frame = [self zagClampedFrame:self.view.frame];
+        self.originalFrame = CGRectMake((frame.origin.x - safe.origin.x) / safe.size.width,
+                                       (frame.origin.y - safe.origin.y) / safe.size.height,
+                                       frame.size.width, frame.size.height);
+        return;
+    }
     CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
     // save origin as normalized coordinates
     self.originalFrame = CGRectMake(self.view.frame.origin.x / maxFrame.size.width, self.view.frame.origin.y / maxFrame.size.height, self.view.frame.size.width, self.view.frame.size.height);

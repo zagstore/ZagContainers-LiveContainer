@@ -5,6 +5,7 @@
 //  Created by s s on 2024/9/21.
 //
 #import "Localization.h"
+#import "LCSharedUtils.h"
 
 @implementation NSString (Localization)
 
@@ -22,6 +23,10 @@
 
 // Instance method to return a localized string
 - (NSString *)localized {
+    // Integrated Zag Store and its LiveProcess: Zag Containers wording,
+    // translated by Zag Store. Nil (upstream behaviour) everywhere else.
+    NSString *zag = [LCSharedUtils zagRuntimeStringForKey:self];
+    if (zag) return zag;
     NSString *message = [[NSUserDefaults lcMainBundle] localizedStringForKey:self value:@"" table:nil];
     
     if (![message isEqualToString:self]) {

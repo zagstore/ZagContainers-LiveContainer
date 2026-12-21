@@ -53,7 +53,7 @@ struct LCPath {
 }
 
 class SharedModel: ObservableObject {
-    @Published var selectedTab: LCTabIdentifier = .apps
+    @Published var selectedTab: LCTabIdentifier = .zag
     @Published var deepLink: URL?
     
     @Published var isHiddenAppUnlocked = false
@@ -163,6 +163,8 @@ extension String: @retroactive LocalizedError {
     }()
     
     var loc: String {
+        // Integrated Zag Store: Zag Containers wording through Zag Store's translations.
+        if let zag = LCSharedUtils.zagRuntimeString(forKey: self) { return zag }
         let message = NSLocalizedString(self, comment: "")
         if message != self {
             return message
@@ -305,6 +307,7 @@ extension NSNotification {
 }
 
 public enum LCTabIdentifier: Hashable {
+    case zag  // Zag Containers management
     case sources
     case apps
     case tweaks

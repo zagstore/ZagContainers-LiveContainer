@@ -7,6 +7,7 @@
 #import "PlugInKitPrivate.h"
 #import "PrivateXPC.h"
 #import "LCSharedUtils.h"
+#import "GuestIPCValidation.h"
 #import "utils.h"
 #import <dlfcn.h>
 #import <signal.h>
@@ -30,7 +31,6 @@ static NSError *listenerError;
 static NSError *LCProcessError(NSString *description) {
     return [NSError errorWithDomain:@"LivePlugIn" code:2 userInfo:@{NSLocalizedDescriptionKey: description}];
 }
-
 
 @implementation LCLivePlugIn
 
@@ -120,18 +120,30 @@ static NSError *LCProcessError(NSString *description) {
 
                     return;
                 }
-                if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) return;
-                int64_t command = xpc_dictionary_get_int64(event, "cmd");
+                if (xpc_get_type(event) != XPC_TYPE_DICTIONARY) {
+                    xpc_connection_cancel(peer);
+                    return;
+                }
+                xpc_object_t commandValue = xpc_dictionary_get_value(event, "cmd");
+                if (!commandValue || xpc_get_type(commandValue) != XPC_TYPE_INT64) {
+                    xpc_connection_cancel(peer);
+                    return;
+                }
+                int64_t command = xpc_int64_get_value(commandValue);
                 if (command == LCLivePlugInCommandLaunchConfiguration) {
-                    if (pid.intValue <= 0 || process.connection || pendingConnections[pid]) {
+                    if (xpc_dictionary_get_count(event) != 1 || pid.intValue <= 0 || process.connection || pendingConnections[pid]) {
                         xpc_connection_cancel(peer);
                         return;
                     }
                     pendingConnections[pid] = peer;
                     pendingRequests[pid] = event;
                     [LCLivePlugIn resolvePendingRequests];
-                } else if (command == LCLivePlugInCommandError && process.connection == peer) {
+                } else if (command == LCLivePlugInCommandError && process.connection == peer && xpc_dictionary_get_count(event) == 2) {
                     const char *message = xpc_dictionary_get_string(event, "error");
+                    if (!message || strnlen(message, 4097) > 4096) {
+                        xpc_connection_cancel(peer);
+                        return;
+                    }
                     xpc_object_t reply = xpc_dictionary_create_reply(event);
                     if (reply) xpc_connection_send_message(peer, reply);
                     [process failWithError:LCProcessError(message ? @(message) : @"LivePlugIn failed to launch")];
@@ -168,7 +180,9 @@ static NSError *LCProcessError(NSString *description) {
             if (!reply) return;
             audit_token_t audit = {{0}};
             xpc_dictionary_get_audit_token(request, &audit);
-            if (audit.val[5] && xpc_dictionary_get_int64(request, "cmd") == LCLivePlugInCommandConnect) {
+            xpc_object_t command = xpc_dictionary_get_value(request, "cmd");
+            if (audit.val[5] && xpc_dictionary_get_count(request) == 1 && command &&
+                xpc_get_type(command) == XPC_TYPE_INT64 && xpc_int64_get_value(command) == LCLivePlugInCommandConnect) {
                 xpc_dictionary_set_value(reply, "listener", endpoint);
             } else {
                 xpc_dictionary_set_string(reply, "error", "Invalid LivePlugIn connection request");
@@ -185,7 +199,15 @@ static NSError *LCProcessError(NSString *description) {
 - (instancetype)initWithUUID:(NSUUID*)identifier configuration:(NSDictionary *)configuration {
     _identifier = identifier;
     NSError* error;
-    _configurationData = [NSKeyedArchiver archivedDataWithRootObject:configuration requiringSecureCoding:NO error:&error];
+    if (!LCIsGuestIPCValue(configuration, 0)) {
+        listenerError = LCProcessError(@"Refused launch configuration containing unsupported object types");
+        return nil;
+    }
+    _configurationData = [NSKeyedArchiver archivedDataWithRootObject:configuration requiringSecureCoding:YES error:&error];
+    if (!_configurationData || _configurationData.length > 16 * 1024 * 1024) {
+        listenerError = LCProcessError(error.localizedDescription ?: @"Launch configuration is too large");
+        return nil;
+    }
     _finished = NO;
     
     launches[self.identifier] = self;

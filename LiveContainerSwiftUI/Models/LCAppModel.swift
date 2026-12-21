@@ -223,6 +223,12 @@ class LCAppModel: ObservableObject, Hashable {
     
     // You should let LCAppModel.runApp to decide whether to run in multitask mode, but you may override the multitask parameter if necessary
     func runApp(multitask: Bool? = nil, containerFolderName : String? = nil, bundleIdOverride : String? = nil, urlStr : String? = nil, forceJIT: Bool? = nil) async throws{
+        guard ZagRuntimeSharedStorage.containersHostAllowed() else {
+            throw "Zag Containers is unavailable or turned off."
+        }
+        if LCSharedUtils.isIntegratedZagStore(), await ZagHostLibrary.profileMaintenanceActive {
+            throw "Wait for the profile operation to finish."
+        }
         if isAppRunning {
             return
         }
@@ -245,9 +251,41 @@ class LCAppModel: ObservableObject, Hashable {
         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
         
         let classicMode = appInfo.defaultClassicMode
-        let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
+        var multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
+        let integrated = LCSharedUtils.isIntegratedZagStore()
+        var integratedClaim: UUID?
+        defer {
+            if let claim = integratedClaim {
+                Task { @MainActor in ZagGuestSwitch.releaseLaunch(claim) }
+            }
+        }
+        if integrated {
+            guard let bundle = appInfo.relativeBundlePath, let profile = currentDataFolder,
+                  UUID(uuidString: profile) != nil,
+                  uiContainers.contains(where: { $0.folderName == profile }) else {
+                throw "The selected app or profile is unavailable."
+            }
+            integratedClaim = try await ZagGuestSwitch.claimLaunch(bundle: bundle, profile: profile)
+            LCLaunchDiagnostics.beginAttempt(forBundle: appInfo.bundleIdentifier() ?? appInfo.relativeBundlePath ?? "unknown",
+                                             container: containerFolderName ?? uiSelectedContainer?.folderName)
+            // The Store holds signing credentials: a guest may run only in the
+            // separately signed LiveProcess extension, never by relaunching the
+            // Store itself (classic mode) or under a host JIT session.
+            guard classicMode == 0, !(appInfo.isJITNeeded || appInfo.is32bit), forceJIT != true else {
+                LCLaunchDiagnostics.record("launch-refused", detail: "classic or JIT launch required")
+                LCLaunchDiagnostics.finish(withOutcome: "refused: the app needs classic or JIT launch")
+                throw "This app needs classic or JIT launch, which would run it inside Zag Store. It is not supported here."
+            }
+            guard LCSharedUtils.prepareIntegratedHostRuntime() else {
+                LCLaunchDiagnostics.record("launch-refused", detail: "host runtime state could not be prepared")
+                LCLaunchDiagnostics.finish(withOutcome: "refused: runtime not initialised")
+                throw "The Containers runtime could not be initialised. No app was launched."
+            }
+            LCLaunchDiagnostics.record("liveprocess-mode", detail: "reply scheme \(UserDefaults.lcAppUrlScheme() ?? "none")")
+            multitask = true
+        }
         
-        if MultitaskManager.isMultitasking() || multitask,
+        if !integrated, MultitaskManager.isMultitasking() || multitask,
            let currentDataFolder {
             if await bringExistingMultitaskWindowIfNeeded(dataUUID: currentDataFolder, urlScheme: urlStr) {
                 return
@@ -261,7 +299,7 @@ class LCAppModel: ObservableObject, Hashable {
 //        }
         
         // if the selected container is in use (either other lc or multitask), open the host lc associated with it
-        if
+        if !integrated,
             let fn = uiSelectedContainer?.folderName,
             var runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: fn)
         {
@@ -332,17 +370,21 @@ class LCAppModel: ObservableObject, Hashable {
                 isAppRunning = false
             }}
         }
+        if integrated { LCLaunchDiagnostics.record("guest-sign-check-begin", detail: "checking prepared guest") }
         try await signApp(force: false)
+        if integrated { LCLaunchDiagnostics.record("guest-sign-check-end", detail: "prepared guest check complete") }
         
-        if let bundleIdOverride {
-            UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
-        } else {
-            UserDefaults.standard.set(self.appInfo.relativeBundlePath, forKey: "selected")
+        if !integrated {
+            if let bundleIdOverride {
+                UserDefaults.standard.set(bundleIdOverride, forKey: "selected")
+            } else {
+                UserDefaults.standard.set(self.appInfo.relativeBundlePath, forKey: "selected")
+            }
+            if let urlStr {
+                UserDefaults.standard.setValue(urlStr, forKey: "launchAppUrlScheme")
+            }
+            UserDefaults.standard.set(uiSelectedContainer?.folderName, forKey: "selectedContainer")
         }
-        if let urlStr {
-            UserDefaults.standard.setValue(urlStr, forKey: "launchAppUrlScheme")
-        }
-        UserDefaults.standard.set(uiSelectedContainer?.folderName, forKey: "selectedContainer")
         
         var jitNeeded = appInfo.isJITNeeded || appInfo.is32bit
         if let forceJIT {
@@ -382,7 +424,35 @@ class LCAppModel: ObservableObject, Hashable {
                 }
             }
         } else if multitask, #available(iOS 16.0, *) {
-            try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+            do {
+                if integrated {
+                    guard let bundle = self.appInfo.relativeBundlePath,
+                          bundleIdOverride == nil || bundleIdOverride == bundle,
+                          let profile = currentDataFolder, UUID(uuidString: profile) != nil,
+                          uiContainers.contains(where: { $0.folderName == profile }) else {
+                        throw "The selected app or profile is unavailable."
+                    }
+                    // Captured values cannot be replaced by another selection while preparing.
+                    try await ZagGuestLaunchCopy.prepareForLaunch(bundleName: bundle)
+                    LCLaunchDiagnostics.record("launch-dispatched", detail: "selected \(bundle)")
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        LCUtils.launchIntegratedGuest(appInfo.displayName() ?? "App", bundleID: bundle,
+                                                     profileID: profile, launchURL: urlStr) { pid, error in
+                            if let error { continuation.resume(throwing: error) }
+                            else if pid == nil { continuation.resume(throwing: "Failed to obtain PID from LiveProcess") }
+                            else { continuation.resume() }
+                        }
+                    }
+                } else {
+                    try await LCUtils.launchMultitaskGuestApp(appInfo.displayName())
+                }
+            } catch {
+                if integrated {
+                    LCLaunchDiagnostics.record("launch-error", detail: error.localizedDescription)
+                    LCLaunchDiagnostics.finish(withOutcome: "failed: \(error.localizedDescription)")
+                }
+                throw error
+            }
         } else {
             if #available(iOS 26.0, *), FileManager.default.fileExists(atPath: "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE") {
                 let fileContents = "\(appInfo.bundlePath()!)/Frameworks/MetalANGLE.framework/MetalANGLE".data(using: .utf8)

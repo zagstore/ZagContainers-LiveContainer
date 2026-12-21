@@ -6,6 +6,7 @@
 #import "LCAppInfo.h"
 #import "LCUtils.h"
 #import "../../LiveContainer/LCSharedUtils.h"
+#import "LiveContainerSwiftUI-Swift.h"
 
 
 @implementation LCAppInfo
@@ -185,23 +186,21 @@
     
     // check if icon is cached on disk
     UIImage* uiIcon;
-    NSString* cachedIconPath;
-    if(isDarkIcon) {
-        cachedIconPath = [_bundlePath stringByAppendingPathComponent:@"LCAppIconDark.png"];
-    } else {
-        cachedIconPath = [_bundlePath stringByAppendingPathComponent:@"LCAppIconLight.png"];
-    }
-    NSURL* cachedIconUrl = [NSURL fileURLWithPath:cachedIconPath];
+    NSString* cachedIconPath = [self cachedIconPathDark:isDarkIcon];
+    NSURL* cachedIconUrl = cachedIconPath ? [NSURL fileURLWithPath:cachedIconPath] : nil;
     
-    if([NSFileManager.defaultManager fileExistsAtPath:cachedIconPath]) {
+    if(cachedIconPath && [NSFileManager.defaultManager fileExistsAtPath:cachedIconPath]) {
         CGImageRef imageRef = loadCGImageFromURL(cachedIconUrl);
-        uiIcon = [UIImage imageWithCGImage:imageRef];
+        if (imageRef) {
+            uiIcon = [UIImage imageWithCGImage:imageRef];
+            CGImageRelease(imageRef);
+        }
     }
     
     // generate and save icon cache to disk
     if(!uiIcon) {
         uiIcon = [UIImage generateIconForBundleURL:[NSURL fileURLWithPath:_bundlePath] style:isDarkIcon hasBorder:YES];
-        saveCGImage([uiIcon CGImage], cachedIconUrl);
+        if (cachedIconUrl) saveCGImage([uiIcon CGImage], cachedIconUrl);
     }
     
     // cache icon to memory
@@ -215,7 +214,25 @@
 
 }
 
+// Integrated Zag Store: the cache lives in the Store's private Caches, never in
+// the integrity-protected guest bundle (whose recorded files stay untouched).
+// Standalone hosts keep upstream's in-bundle cache.
+- (NSString *)cachedIconPathDark:(BOOL)isDarkIcon {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        return [ZagGuestIconCache pathForBundlePath:_bundlePath dark:isDarkIcon];
+    }
+    return [_bundlePath stringByAppendingPathComponent:isDarkIcon ? @"LCAppIconDark.png" : @"LCAppIconLight.png"];
+}
+
 - (void)clearIconCache {
+    if (LCSharedUtils.isIntegratedZagStore) {
+        [ZagGuestIconCache removeCacheForBundleName:_bundlePath.lastPathComponent];
+        [self setCachedColor:nil];
+        [self setCachedColorDark:nil];
+        _cachedIcon = nil;
+        _cachedIconDark = nil;
+        return;
+    }
     NSString* lightModeIconPath = [_bundlePath stringByAppendingPathComponent:@"LCAppIconLight.png"];
     NSString* darkModeIconPath = [_bundlePath stringByAppendingPathComponent:@"LCAppIconDark.png"];
     [NSFileManager.defaultManager removeItemAtPath:lightModeIconPath error:nil];

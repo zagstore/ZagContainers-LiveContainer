@@ -6,6 +6,8 @@
 //
 
 #include "Global.xcconfig"
+#include "../../../Feather.xcconfig"
 
-PRODUCT_BUNDLE_IDENTIFIER = $(LIVECONTAINER_BUNDLE_IDENTIFIER).LiveProcess
+PRODUCT_BUNDLE_IDENTIFIER = $(FEATHER_PRODUCT_BUNDLE_IDENTIFIER)$(FEATHER_DISAMBIGUATOR).LiveProcess
+APP_GROUP_ZAG_RUNTIME = group.app.zagstore.runtime$(FEATHER_DISAMBIGUATOR)
 

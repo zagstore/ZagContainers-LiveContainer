@@ -11,10 +11,14 @@
 #import "LCMachOUtils.h"
 #include "mach_excServer.h"
 #import "../utils.h"
-#import "../dyld_bypass_validation.h"
+#import "../dyld_runtime_symbols.h"
 @import Darwin;
 @import Foundation;
 @import MachO;
+
+// Private dyld entry point used by the existing sandbox-scoped mmap retry.
+// This declares the callable symbol only; it does not alter its implementation.
+extern void *__mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset);
 
 typedef uint32_t dyld_platform_t;
 
@@ -56,26 +60,29 @@ static void ensureBreakpointExceptionHandler(void) {
     pthread_create(&thread, NULL, exception_handler, NULL);
 }
 
-static void overwriteAppExecutableFileType(void) {
+static bool overwriteAppExecutableFileType(void) {
     struct mach_header_64* appImageMachOHeader = (struct mach_header_64*) orig_dyld_get_image_header(appMainImageIndex);
-    kern_return_t kret = builtin_vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(appImageMachOHeader), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+    if (!appImageMachOHeader) return false;
+    kern_return_t kret = vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(*appImageMachOHeader), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
     if(kret != KERN_SUCCESS) {
-        NSLog(@"[LC] failed to change appImageMachOHeader to rw");
-    } else {
-        NSLog(@"[LC] changed appImageMachOHeader to rw");
-        appImageMachOHeader->filetype = MH_EXECUTE;
-        builtin_vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(appImageMachOHeader), false,  PROT_READ);
+        NSLog(@"[LC] vm_protect denied guest Mach-O header write: %d", kret);
+        return false;
     }
+    appImageMachOHeader->filetype = MH_EXECUTE;
+    kret = vm_protect(mach_task_self(), (vm_address_t)appImageMachOHeader, sizeof(*appImageMachOHeader), false, PROT_READ);
+    if(kret != KERN_SUCCESS) {
+        NSLog(@"[LC] failed to restore guest Mach-O header read-only protection: %d", kret);
+        abort();
+    }
+    return true;
 }
 
 static inline int translateImageIndex(int origin) {
     if(origin == lcImageIndex) {
         if(!appExecutableFileTypeOverwritten) {
-            overwriteAppExecutableFileType();
-            appExecutableFileTypeOverwritten = true;
+            appExecutableFileTypeOverwritten = overwriteAppExecutableFileType();
         }
-        
-        return appMainImageIndex;
+        return appExecutableFileTypeOverwritten ? appMainImageIndex : origin;
     }
     
     return origin;
@@ -85,9 +92,9 @@ void* hook_dlsym(void * __handle, const char * __symbol) {
     if(__handle == (void*)RTLD_MAIN_ONLY) {
         if(strcmp(__symbol, MH_EXECUTE_SYM) == 0) {
             if(!appExecutableFileTypeOverwritten) {
-                overwriteAppExecutableFileType();
-                appExecutableFileTypeOverwritten = true;
+                appExecutableFileTypeOverwritten = overwriteAppExecutableFileType();
             }
+            if (!appExecutableFileTypeOverwritten) return NULL;
             return (void*)orig_dyld_get_image_header(appMainImageIndex);
         }
         __handle = appExecutableHandle;
@@ -132,11 +139,14 @@ void hideLiveContainerImageCallback(const struct mach_header* header, intptr_t v
         snprintf(fakePath, sizeof(fakePath), "/usr/lib/%p.dylib", header);
         kern_return_t ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, PATH_MAX, false, PROT_READ | PROT_WRITE);
         if(ret != KERN_SUCCESS) {
-            os_thread_self_restrict_tpro_to_rw();
+            NSLog(@"[LC] vm_protect denied image path update: %d", ret);
+            return;
         }
         strcpy((char *)info.dli_fname, fakePath);
+        ret = vm_protect(mach_task_self(), (vm_address_t)info.dli_fname, PATH_MAX, false, PROT_READ);
         if(ret != KERN_SUCCESS) {
-            os_thread_self_restrict_tpro_to_ro();
+            NSLog(@"[LC] failed to restore image path read-only protection: %d", ret);
+            abort();
         }
     }
 }
@@ -256,17 +266,17 @@ bool performHookDyldApi(const char* functionName, uint32_t adrpOffset, void** or
     }
 
     
-    kern_return_t ret = builtin_vm_protect(mach_task_self(), (mach_vm_address_t)vtableFunctionPtr, sizeof(uintptr_t), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+    kern_return_t ret = vm_protect(mach_task_self(), (mach_vm_address_t)vtableFunctionPtr, sizeof(uintptr_t), false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LC] vm_protect denied dyld vtable update: %d", ret);
+        return false;
     }
     *origFunction = (void*)*(void**)vtableFunctionPtr;
     *(uint64_t*)vtableFunctionPtr = (uint64_t)hookFunction;
-    builtin_vm_protect(mach_task_self(), (mach_vm_address_t)vtableFunctionPtr, sizeof(uintptr_t), false, PROT_READ);
+    ret = vm_protect(mach_task_self(), (mach_vm_address_t)vtableFunctionPtr, sizeof(uintptr_t), false, PROT_READ);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_ro();
+        NSLog(@"[LC] failed to restore dyld vtable read-only protection: %d", ret);
+        abort();
     }
     return true;
 }
@@ -339,14 +349,14 @@ void DyldHookLoadableIntoProcess(void) {
     size_t patchSize = sizeof(uint32_t[2]);
 
     kern_return_t kret;
-    kret = builtin_vm_protect(mach_task_self(), (vm_address_t)patchAddr, patchSize, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
-    assert(kret == KERN_SUCCESS);
+    kret = vm_protect(mach_task_self(), (vm_address_t)patchAddr, patchSize, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+    if (kret != KERN_SUCCESS) { NSLog(@"[LC] vm_protect denied simulator dyld patch: %d", kret); return; }
 
     patchAddr[0] = 0xD2800020; // mov x0, #1
     patchAddr[1] = 0xD65F03C0; // ret
 
-    kret = builtin_vm_protect(mach_task_self(), (vm_address_t)patchAddr, patchSize, false, PROT_READ | PROT_EXEC);
-    assert(kret == KERN_SUCCESS);
+    kret = vm_protect(mach_task_self(), (vm_address_t)patchAddr, patchSize, false, PROT_READ | PROT_EXEC);
+    if (kret != KERN_SUCCESS) { NSLog(@"[LC] failed to restore simulator dyld executable protection: %d", kret); abort(); }
 }
 #endif
 
@@ -512,10 +522,10 @@ void *dlopen_nolock(const char *path, int mode) {
     kern_return_t ret;
     mach_vm_address_t vtablePageStart = (mach_vm_address_t)((uint64_t)lockPtr & ~(16384 - 1));
     
-    ret = builtin_vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
+    ret = vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ | PROT_WRITE | VM_PROT_COPY);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LC] vm_protect denied dlopen lock update: %d", ret);
+        return NULL;
     }
     void *origLockPtr = *lockPtr, *origUnlockPtr = *unlockPtr, *origTryLockPtr = 0;
     *lockPtr = hook_libdyld_os_unfair_recursive_lock_lock_with_options;
@@ -525,10 +535,10 @@ void *dlopen_nolock(const char *path, int mode) {
         *trylockPtr = hook_libdyld_os_unfair_recursive_lock_trylock;
     }
     
-    ret = builtin_vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ);
+    ret = vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LC] failed to restore dlopen lock read-only protection: %d", ret);
+        abort();
     }
     
     void *result;
@@ -538,10 +548,10 @@ void *dlopen_nolock(const char *path, int mode) {
         result = dlopen(path, mode);
     }
     
-    ret = builtin_vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ | PROT_WRITE);
+    ret = vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ | PROT_WRITE);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LC] vm_protect denied dlopen lock restoration: %d", ret);
+        abort();
     }
     *lockPtr = origLockPtr;
     *unlockPtr = origUnlockPtr;
@@ -549,10 +559,10 @@ void *dlopen_nolock(const char *path, int mode) {
         *trylockPtr = origTryLockPtr;
     }
     
-    ret = builtin_vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ);
+    ret = vm_protect(mach_task_self(), vtablePageStart, 16384, false, PROT_READ);
     if(ret != KERN_SUCCESS) {
-        assert(os_tpro_is_supported());
-        os_thread_self_restrict_tpro_to_rw();
+        NSLog(@"[LC] failed to restore dlopen lock read-only protection: %d", ret);
+        abort();
     }
 #else
     litehook_rebind_symbol(libdyldHeader, os_unfair_recursive_lock_lock_with_options, hook_libdyld_os_unfair_recursive_lock_lock_with_options, nil);
@@ -631,43 +641,6 @@ void* jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off
     return map;
 }
 
-static void *machOChainedFixupsValidLinkedit;
-static void *machOHeaderValidLinkeditStructure;
-static void *machoErrorCtor;
-
-void bypass_linkedit_checks(void (^block)(void)) {
-    void *validLinkedit = findDyldSymbolWithCache(@"__ZNK6mach_o13ChainedFixups13validLinkeditEybNSt3__14spanIKNS_13MappedSegmentELm18446744073709551615EEEb", &machOChainedFixupsValidLinkedit);
-    void *validLinkeditStructure = findDyldSymbolWithCache(@"__ZNK6mach_o6Header22validStructureLinkeditERKNS_6PolicyEy", &machOHeaderValidLinkeditStructure);
-    arm_debug_state64_t origValidLinkeditDebugState = {0};
-    exception_mask_t validLinkeditMask = EXC_MASK_BREAKPOINT;
-    mach_msg_type_number_t validLinkeditMasksCnt = 1;
-    exception_handler_t validLinkeditHandler = excPort;
-    exception_behavior_t validLinkeditBehavior = EXCEPTION_STATE | MACH_EXCEPTION_CODES;
-    thread_state_flavor_t validLinkeditFlavor = ARM_THREAD_STATE64;
-    mach_port_t thread = mach_thread_self();
-    if(validLinkedit) {
-        ensureBreakpointExceptionHandler();
-        validLinkeditHandler = excPort;
-        thread_get_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&origValidLinkeditDebugState, &(mach_msg_type_number_t){ARM_DEBUG_STATE64_COUNT});
-        thread_swap_exception_ports(thread, validLinkeditMask, validLinkeditHandler, validLinkeditBehavior, validLinkeditFlavor, &validLinkeditMask, &validLinkeditMasksCnt, &validLinkeditHandler, &validLinkeditBehavior, &validLinkeditFlavor);
-        assert(validLinkeditMasksCnt == 1);
-
-        arm_debug_state64_t hookDebugState = origValidLinkeditDebugState;
-        hookDebugState.__bvr[1] = (uint64_t)validLinkedit;
-        hookDebugState.__bcr[1] = 0x1e5;
-        hookDebugState.__bvr[2] = (uint64_t)validLinkeditStructure;
-        hookDebugState.__bcr[2] = 0x1e5;
-        thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&hookDebugState, ARM_DEBUG_STATE64_COUNT);
-    }
-
-    block();
-    
-    if(validLinkedit) {
-        thread_set_state(thread, ARM_DEBUG_STATE64, (thread_state_t)&origValidLinkeditDebugState, ARM_DEBUG_STATE64_COUNT);
-        thread_swap_exception_ports(thread, validLinkeditMask, validLinkeditHandler, validLinkeditBehavior, validLinkeditFlavor, &validLinkeditMask, &validLinkeditMasksCnt, &validLinkeditHandler, &validLinkeditBehavior, &validLinkeditFlavor);
-    }
-}
-
 void bypass_os_variant_has_internal_content(void (^block)(void)) {
 #if !TARGET_OS_SIMULATOR
     const char *libsystem_darwinPath = "/usr/lib/system/libsystem_darwin.dylib";
@@ -700,24 +673,14 @@ kern_return_t catch_mach_exception_raise_state( mach_port_t exception_port, exce
     arm_thread_state64_t *old = (arm_thread_state64_t *)old_state;
     arm_thread_state64_t *new = (arm_thread_state64_t *)new_state;
     uint64_t pc = arm_thread_state64_get_pc(*old);
-    // TODO: merge with dyld bypass?
+    // Route only the sandbox-blocked mmap through the existing scoped workaround.
     if(pc == (uint64_t)orig_dyld_mmap) {
         *new = *old;
         *new_stateCnt = old_stateCnt;
         arm_thread_state64_set_pc_fptr(*new, jitless_hook_mmap);
         return KERN_SUCCESS;
-    } else if (pc == (uint64_t)machOChainedFixupsValidLinkedit || pc == (uint64_t)machOHeaderValidLinkeditStructure) {
-        *new = *old;
-        *new_stateCnt = old_stateCnt;
-        static char emptyValidLinkeditBuffer[100] = "Create an issue on LiveContainer GitHub if you see this.";
-        void (*ctor)(void* self, char* msg) = (void (*)(void*, char*))findDyldSymbolWithCache(@"__ZN6mach_o5ErrorC1EPKcz", &machoErrorCtor);
-        ctor((void *)old->__x[8], emptyValidLinkeditBuffer);
-        // not sure if this offset will change again
-        *(uint8_t *)(((void *)old->__x[8]) + 0xa0) = 0;
-        arm_thread_state64_set_pc_presigned_fptr(*new, arm_thread_state64_get_lr_fptr(*old) ?: (void *)arm_thread_state64_get_lr(*old));
-        return KERN_SUCCESS;
     }
-    NSLog(@"[DyldLVBypass] Unknown breakpoint at pc: %p", (void*)pc);
+    NSLog(@"[DyldSandboxMap] Unknown breakpoint at pc: %p", (void*)pc);
     return KERN_FAILURE;
 }
 
