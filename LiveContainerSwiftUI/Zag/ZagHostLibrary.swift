@@ -56,6 +56,18 @@ enum ZagHostLibrary {
         guard ZagRuntimeSharedStorage.containersHostAllowed() else {
             throw ZagGuestInstaller.Failure.refused("Zag Containers is unavailable or turned off.")
         }
+		// Build 84: an update of an app with "Back Up Before Updates" first backs
+		// up every profile to Zag Store's own storage. If that fails, the update
+		// is not installed.
+		if approved.installedVersion != nil,
+		   let existing = guests.first(where: { $0.appInfo.relativeBundlePath == approved.manifest.bundleName }),
+		   ZagGuestPreferences.backsUpBeforeUpdate(approved.manifest.bundleName) {
+			do { try await automaticBackup(existing) }
+			catch {
+				throw ZagDataArchive.Failure.refused(ZagRuntimeTextBridge.text(
+					"The automatic backup before this update failed, so the update was not installed: {0}", error.localizedDescription))
+			}
+		}
 		let installer = installer
 		let result = try await Task.detached { try installer.install(package: package, approved: approved) }.value
 		guard let info = LCAppInfo(bundlePath: LCPath.bundlePath.appendingPathComponent(result.bundleName).path) else {
@@ -136,6 +148,7 @@ enum ZagHostLibrary {
 		guard model.uiContainers.count > 1 else { throw ZagDataArchive.Failure.refused("An app keeps at least one profile. Erase its data instead.") }
 		try removeDataFolder(container.folderName)
 		model.uiContainers.removeAll { $0.folderName == container.folderName }
+		ZagGuestPreferences.forgetProfile(container.folderName)
 		if model.uiDefaultDataFolder == container.folderName, let next = model.uiContainers.first { makeDefault(next, of: model) }
 		if model.uiSelectedContainer?.folderName == container.folderName { model.uiSelectedContainer = model.uiContainers.first }
 		model.appInfo.containers = model.uiContainers
@@ -202,6 +215,7 @@ enum ZagHostLibrary {
 		// Launch copy first, so no launchable copy outlives the installed app.
 		try ZagGuestLaunchCopy.removeLaunchCopy(relative)
 		try FileManager.default.removeItem(at: bundle)
+		if !keepData { ZagGuestPreferences.forgetGuest(relative) }
 		try? FileManager.default.removeItem(at: ZagGuestLaunchCopy.recordURL(relative))
 		ZagGuestIconCache.removeCache(bundleName: relative)
 		if !keepData { for container in model.uiContainers { try? removeDataFolder(container.folderName) } }
@@ -213,6 +227,71 @@ enum ZagHostLibrary {
 	}
 
 	// MARK: Backup
+
+	// MARK: Automatic backups and cache cleanup (Build 84)
+
+	/// Zag Store's private Application Support, never the shared runtime storage.
+	static var automaticBackupFolder: URL? {
+		FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+			.appendingPathComponent("ZagContainerBackups", isDirectory: true)
+	}
+	static let automaticBackupsKept = 3
+
+	static func automaticBackups(_ model: LCAppModel) -> [URL] {
+		guard let root = automaticBackupFolder, let bundle = model.appInfo.relativeBundlePath,
+			  ZagGuestInstaller.isSafeRelativePath(bundle), !bundle.contains("/") else { return [] }
+		let folder = root.appendingPathComponent(bundle, isDirectory: true)
+		let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+		return files.filter { $0.pathExtension == ZagDataArchive.fileExtension }.sorted {
+			let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+			let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+			return a > b
+		}
+	}
+
+	/// Backs up every profile, then keeps the newest `automaticBackupsKept`
+	/// per profile count. Caller holds profile maintenance.
+	private static func automaticBackup(_ model: LCAppModel) async throws {
+		guard let root = automaticBackupFolder, let bundle = model.appInfo.relativeBundlePath,
+			  ZagGuestInstaller.isSafeRelativePath(bundle), !bundle.contains("/") else {
+			throw ZagDataArchive.Failure.refused("No backup location is available.")
+		}
+		let folder = root.appendingPathComponent(bundle, isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		for container in model.uiContainers {
+			let archive = try await backupFiles(container, of: model)
+			let target = folder.appendingPathComponent(archive.lastPathComponent)
+			try FileManager.default.moveItem(at: archive, to: target)
+		}
+		let keep = automaticBackupsKept * max(model.uiContainers.count, 1)
+		for old in automaticBackups(model).dropFirst(keep) { try? FileManager.default.removeItem(at: old) }
+		NSLog("ZAG-CONTAINERS automatic backup of %@: %d profile(s)", bundle, model.uiContainers.count)
+	}
+
+	/// Removes only `Library/Caches` and `tmp` contents of one profile, never
+	/// while any guest runs or launches. Returns the bytes freed.
+	static func clearCaches(_ container: LCContainer) async throws -> Int64 {
+		try beginProfileMaintenance()
+		defer { profileMaintenanceActive = false }
+		guard UUID(uuidString: container.folderName) != nil else { throw ZagDataArchive.Failure.refused("This profile cannot be changed here.") }
+		let profile = LCPath.dataPath.appendingPathComponent(container.folderName, isDirectory: true)
+		return try await Task.detached(priority: .utility) { () -> Int64 in
+			let fm = FileManager.default
+			var freed: Int64 = 0
+			for sub in ["Library/Caches", "tmp"] {
+				let folder = profile.appendingPathComponent(sub, isDirectory: true)
+				var isDirectory: ObjCBool = false
+				guard fm.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue,
+					  (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { continue }
+				for item in try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+					let file = (try? item.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+					freed += Int64(file) + ZagHostLibrary.size(of: item)
+					try fm.removeItem(at: item)
+				}
+			}
+			return freed
+		}.value
+	}
 
 	static var exportFolder: URL { FileManager.default.temporaryDirectory.appendingPathComponent("ZagExports", isDirectory: true) }
 

@@ -76,6 +76,8 @@ public struct ZagContainerRowPresentation {
     public let last: Bool
     public let open: () -> Void
     public let manage: () -> Void
+    /// Build 84: the pill's action ("Open", "Resume", "Update" or "Install").
+    public var action: String = "Open"
 }
 
 public struct ZagContainerSectionPresentation {
@@ -95,6 +97,30 @@ public struct ZagContainerPillPresentation {
     }
 }
 
+/// An app Zag Store has imported (Build 84). The page lists it under Updates
+/// when an installed guest has the same bundle identifier and an older
+/// version, or under Ready to Install when no guest has it. `install` starts
+/// the Store's own install flow (signing choice, review and confirmation).
+public struct ZagContainerCatalogItem: Identifiable {
+    public let id: String
+    public let bundleIdentifier: String
+    public let name: String
+    public let version: String
+    public let icon: AnyView
+    public let install: () -> Void
+    public init(id: String, bundleIdentifier: String, name: String, version: String, icon: AnyView, install: @escaping () -> Void) {
+        self.id = id; self.bundleIdentifier = bundleIdentifier; self.name = name
+        self.version = version; self.icon = icon; self.install = install
+    }
+
+    /// True when `version` is newer than `installed` (numeric comparison;
+    /// unknown or equal versions are never reported as updates).
+    public static func isNewer(_ version: String, than installed: String?) -> Bool {
+        guard let installed, !installed.isEmpty, !version.isEmpty else { return false }
+        return version.compare(installed, options: .numeric) == .orderedDescending
+    }
+}
+
 public struct ZagContainerPagePresentation {
     public let search: Binding<String>
     public let about: Binding<Bool>
@@ -102,13 +128,23 @@ public struct ZagContainerPagePresentation {
     public let header: (ZagContainerSectionPresentation) -> AnyView
     public let pill: (ZagContainerPillPresentation) -> AnyView
     public let list: (AnyView, Bool) -> AnyView
+    /// Build 84: Store-imported apps, and a request (from the plus menu) to
+    /// restore a profile backup.
+    public let catalog: [ZagContainerCatalogItem]
+    public let restore: Binding<Bool>
+    /// Build 84: the Store's code-signature reader (signer certificate DER).
+    public let signer: ((URL) -> Data?)?
     public init(search: Binding<String>, about: Binding<Bool>,
                 row: @escaping (ZagContainerRowPresentation) -> AnyView,
                 header: @escaping (ZagContainerSectionPresentation) -> AnyView,
                 pill: @escaping (ZagContainerPillPresentation) -> AnyView,
-                list: @escaping (AnyView, Bool) -> AnyView) {
+                list: @escaping (AnyView, Bool) -> AnyView,
+                catalog: [ZagContainerCatalogItem] = [],
+                restore: Binding<Bool> = .constant(false),
+                signer: ((URL) -> Data?)? = nil) {
         self.search = search; self.about = about; self.row = row
         self.header = header; self.pill = pill; self.list = list
+        self.catalog = catalog; self.restore = restore; self.signer = signer
     }
 }
 

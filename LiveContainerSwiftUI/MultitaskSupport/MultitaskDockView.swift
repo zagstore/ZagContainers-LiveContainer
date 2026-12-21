@@ -129,6 +129,11 @@ class AppInfoProvider {
 @available(iOS 16.0, *)
 @objc public class MultitaskDockManager: NSObject, ObservableObject {
     @objc public static let shared = MultitaskDockManager()
+    /// Build 84: true once `shared` exists. Code that runs during ordinary
+    /// Store use (status-bar taps) checks this so that the dock, its window
+    /// host and its observers are created only when a guest window needs them.
+    private static var created = false
+    @objc public static var existingShared: MultitaskDockManager? { created ? shared : nil }
     
     @Published var apps: [DockAppModel] = []
     @Published var isVisible: Bool = false
@@ -324,6 +329,7 @@ class AppInfoProvider {
     
     override init() {
         super.init()
+        Self.created = true
         if isIntegratedHost {
             attachWindowHost()
         } else {
@@ -917,7 +923,10 @@ public struct MultitaskDockSwiftView: View {
             }
             .padding(dynamicPadding)
             .modifier { content in
-                if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
+                if dockManager.isIntegratedHost {
+                    // Build 84: Zag dock material (glass, material or opaque).
+                    content.modifier(ZagDockMaterial(cornerRadius: 15))
+                } else if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
                     content.glassEffect(.regular, in: .rect(cornerRadius: 15))
                 } else {
                     content.background(
@@ -1275,6 +1284,26 @@ struct LoadingIconView: View {
             ProgressView()
                 .progressViewStyle(CircularProgressViewStyle(tint: .white))
                 .scaleEffect(1.2)
+        }
+    }
+}
+
+
+/// Build 84: the integrated Store's dock surface.
+struct ZagDockMaterial: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content.background(shape.fill(Color(uiColor: .secondarySystemBackground)))
+                .overlay(shape.stroke(Color(uiColor: .separator), lineWidth: 1))
+        } else if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: shape)
+        } else {
+            content.background(.thinMaterial, in: shape)
+                .overlay(shape.stroke(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5))
         }
     }
 }

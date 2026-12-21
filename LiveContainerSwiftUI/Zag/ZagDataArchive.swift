@@ -82,19 +82,17 @@ struct ZagDataArchive {
 		}
 	}
 
-	// MARK: Restore
-
-	/// Checks `backup` completely, then moves it into `destination`, which
-	/// must not exist yet. Returns the manifest.
-	static func restore(_ backup: URL, into destination: URL, staging: URL) throws -> Manifest {
-		let fm = FileManager.default
-		guard !fm.fileExists(atPath: destination.path) else { throw Failure.refused("The restore target already exists.") }
-		try? fm.removeItem(at: staging)
-		try fm.createDirectory(at: staging, withIntermediateDirectories: true)
-		defer { try? fm.removeItem(at: staging) }
+	/// Build 84: the validated manifest only (header and file list, no file
+	/// data), to tell which installed app a backup belongs to before restoring.
+	static func manifest(of backup: URL) throws -> Manifest {
 		let input = try FileHandle(forReadingFrom: backup)
 		defer { try? input.close() }
+		return try readManifest(input)
+	}
 
+	/// Reads and validates the header and manifest; `restore` checks every
+	/// file's data afterwards.
+	private static func readManifest(_ input: FileHandle) throws -> Manifest {
 		let header = try read(input, 12)
 		guard header.prefix(8) == magic else { throw Failure.refused("This is not a Zag Containers backup.") }
 		let length = header[8..<12].enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
@@ -114,6 +112,24 @@ struct ZagDataArchive {
 		guard manifest.files.allSatisfy({ $0.sha256.count == 64 && $0.sha256.allSatisfy(\.isHexDigit) }) else {
 			throw Failure.refused("The backup is damaged.")
 		}
+
+		return manifest
+	}
+
+	// MARK: Restore
+
+	/// Checks `backup` completely, then moves it into `destination`, which
+	/// must not exist yet. Returns the manifest.
+	static func restore(_ backup: URL, into destination: URL, staging: URL) throws -> Manifest {
+		let fm = FileManager.default
+		guard !fm.fileExists(atPath: destination.path) else { throw Failure.refused("The restore target already exists.") }
+		try? fm.removeItem(at: staging)
+		try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+		defer { try? fm.removeItem(at: staging) }
+		let input = try FileHandle(forReadingFrom: backup)
+		defer { try? input.close() }
+		let manifest = try readManifest(input)
+
 
 		let root = staging.appendingPathComponent("profile")
 		try fm.createDirectory(at: root, withIntermediateDirectories: false)

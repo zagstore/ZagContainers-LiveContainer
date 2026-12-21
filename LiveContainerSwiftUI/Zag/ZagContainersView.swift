@@ -37,6 +37,9 @@ struct ZagContainersView: View {
     @AppStorage("ZagStore.containers.installedCollapsed") private var installedCollapsed = false
     @AppStorage("ZagStore.containers.unusedCollapsed") private var unusedCollapsed = false
     @AppStorage("ZagStore.containers.favoritesCollapsed") private var favoritesCollapsed = false
+    @AppStorage("ZagStore.containers.recentCollapsed") private var recentCollapsed = false
+    @AppStorage("ZagStore.containers.updatesCollapsed") private var updatesCollapsed = false
+    @AppStorage("ZagStore.containers.readyCollapsed") private var readyCollapsed = false
     @AppStorage("ZagStore.containers.favorites") private var favoriteKeys = ""
     @AppStorage("ZagStore.containers.sort") private var sortMode = "name"
     @AppStorage("ZagStore.experimentalConcurrentGuests") private var concurrentMode = false
@@ -53,7 +56,8 @@ struct ZagContainersView: View {
 	private var shownGuests: [LCAppModel] {
 		let query = effectiveSearch.trimmingCharacters(in: .whitespacesAndNewlines)
 		let matched = ZagHostLibrary.guests.filter { model in
-			query.isEmpty || (model.appInfo.displayName() ?? "").localizedCaseInsensitiveContains(query)
+			query.isEmpty || ZagGuestPreferences.displayName(model).localizedCaseInsensitiveContains(query)
+                || (model.appInfo.displayName() ?? "").localizedCaseInsensitiveContains(query)
                 || (model.appInfo.bundleIdentifier() ?? "").localizedCaseInsensitiveContains(query)
                 || model.uiContainers.contains { $0.name.localizedCaseInsensitiveContains(query) }
 		}
@@ -93,6 +97,10 @@ struct ZagContainersView: View {
 	}
 
 	@State private var switchRequest: ZagGuestSwitch.Request?
+    /// Build 84: a backup chosen from the plus menu, waiting for confirmation.
+    struct RestoreCandidate { let url: URL; let model: LCAppModel; let profile: String; let created: Date }
+    @State private var restoreCandidate: RestoreCandidate?
+    private var restoreRequest: Binding<Bool> { presentation?.restore ?? .constant(false) }
 
     var body: some View {
         Group {
@@ -115,6 +123,26 @@ struct ZagContainersView: View {
             Button("OK") { message = nil; resultURL = nil }
         } message: { Text(message?.text ?? "") }
         .zagGuestSwitchAlert($switchRequest)
+        .fileImporter(isPresented: restoreRequest,
+                      allowedContentTypes: [UTType(filenameExtension: ZagDataArchive.fileExtension) ?? .data, .data]) { result in
+            guard case .success(let url) = result else { return }
+            chooseRestore(url)
+        }
+        .alert(ZagRuntimeTextBridge.text("Restore Backup?"), isPresented: Binding(
+            get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } })) {
+            Button(ZagRuntimeTextBridge.text("Restore")) {
+                guard let candidate = restoreCandidate else { return }
+                restoreCandidate = nil
+                Task { await restore(candidate) }
+            }
+            Button(ZagRuntimeTextBridge.text("Cancel"), role: .cancel) { restoreCandidate = nil }
+        } message: {
+            if let candidate = restoreCandidate {
+                Text(ZagRuntimeTextBridge.text("“{0}” from {1} will be added to {2} as a new profile. Existing profiles are not changed.",
+                    candidate.profile, candidate.created.formatted(date: .abbreviated, time: .shortened),
+                    ZagGuestPreferences.displayName(candidate.model)))
+            }
+        }
         .alert(pending?.title ?? "", isPresented: Binding(get: { pending != nil }, set: { if !$0 { discardPending() } })) {
             Button(pending?.action ?? "Install", role: pending?.warn == true ? .destructive : nil) {
                 if let p = pending {
@@ -276,17 +304,59 @@ struct ZagContainersView: View {
             .refreshable { await refresh() }
     }
 
+    /// Build 84 sections. Every guest appears once, in the first section that
+    /// applies: Running, Updates, Favorites, Recent, Installed. Ready to Install
+    /// lists Store-imported apps that no guest has yet.
+    struct Sections {
+        var running: [LCAppModel] = []
+        var updates: [(LCAppModel, ZagContainerCatalogItem)] = []
+        var favorites: [LCAppModel] = []
+        var recent: [LCAppModel] = []
+        var installed: [LCAppModel] = []
+        var ready: [ZagContainerCatalogItem] = []
+    }
+    static let recentWindow: TimeInterval = 7 * 86_400
+    static let recentLimit = 4
+
+    private func sections(_ presentation: ZagContainerPagePresentation) -> Sections {
+        var result = Sections()
+        let now = Date()
+        let installedIDs = Set(ZagHostLibrary.guests.compactMap { $0.appInfo.bundleIdentifier() })
+        for model in shownGuests {
+            let path = model.appInfo.relativeBundlePath ?? ""
+            if canRunGuests && activeProfile(model) != nil { result.running.append(model); continue }
+            if let update = presentation.catalog
+                .filter({ $0.bundleIdentifier == model.appInfo.bundleIdentifier()
+                          && ZagContainerCatalogItem.isNewer($0.version, than: model.appInfo.version()) })
+                .max(by: { $0.version.compare($1.version, options: .numeric) == .orderedAscending }) {
+                result.updates.append((model, update)); continue
+            }
+            if favorites.contains(path) { result.favorites.append(model); continue }
+            if sortMode == "name", result.recent.count < Self.recentLimit,
+               let last = model.appInfo.lastLaunched, now.timeIntervalSince(last) < Self.recentWindow {
+                result.recent.append(model); continue
+            }
+            result.installed.append(model)
+        }
+        result.recent.sort { ($0.appInfo.lastLaunched ?? .distantPast) > ($1.appInfo.lastLaunched ?? .distantPast) }
+        let query = effectiveSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        var seen = Set<String>()
+        result.ready = presentation.catalog.filter { item in
+            !installedIDs.contains(item.bundleIdentifier) && seen.insert(item.bundleIdentifier).inserted
+                && (query.isEmpty || item.name.localizedCaseInsensitiveContains(query)
+                    || item.bundleIdentifier.localizedCaseInsensitiveContains(query))
+        }
+        return result
+    }
+
     @ViewBuilder
     private func integratedRows(_ presentation: ZagContainerPagePresentation) -> some View {
-        let running = canRunGuests ? shownGuests.filter { activeProfile($0) != nil } : []
-        let installed = shownGuests.filter { !running.contains($0) }
-        let pinned = installed.filter { favorites.contains($0.appInfo.relativeBundlePath ?? "") }
-        let others = installed.filter { !pinned.contains($0) }
+        let groups = sections(presentation)
         if !shownGuests.isEmpty {
             Section {
                 HStack {
                     if concurrentMode && canRunGuests {
-                        Text(ZagRuntimeTextBridge.text("Running") + " \(ZagHostLibrary.guests.filter { activeProfile($0) != nil }.count)/2").font(.subheadline).foregroundStyle(.secondary)
+                        Text(ZagRuntimeTextBridge.text("Running") + " \(groups.running.count)/2").font(.subheadline).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Menu {
@@ -297,16 +367,44 @@ struct ZagContainersView: View {
                 }.listRowSeparator(.hidden).listRowBackground(Color.clear)
             }
         }
-        if !running.isEmpty {
-            integratedSection(running, title: "Running", collapsed: $runningCollapsed, presentation: presentation)
+        if !groups.running.isEmpty {
+            integratedSection(groups.running, title: "Running", collapsed: $runningCollapsed, presentation: presentation)
         }
-        if !pinned.isEmpty {
-            integratedSection(pinned, title: "Favorites", collapsed: $favoritesCollapsed, presentation: presentation)
+        if !groups.updates.isEmpty {
+            Section {
+                presentation.header(.init(title: "Updates", count: groups.updates.count, collapsed: updatesCollapsed,
+                                          toggle: { withAnimation(.easeInOut(duration: 0.28)) { updatesCollapsed.toggle() } }))
+                if !updatesCollapsed {
+                    ForEach(Array(groups.updates.enumerated()), id: \.element.0) { index, pair in
+                        integratedRow(pair.0, last: index == groups.updates.count - 1, presentation: presentation, update: pair.1)
+                    }
+                }
+            }
         }
-        if !others.isEmpty {
-            integratedSection(others, title: "Installed", collapsed: $installedCollapsed, presentation: presentation)
+        if !groups.favorites.isEmpty {
+            integratedSection(groups.favorites, title: "Favorites", collapsed: $favoritesCollapsed, presentation: presentation)
         }
-        if ZagHostLibrary.guests.isEmpty && canRunGuests {
+        if !groups.recent.isEmpty {
+            integratedSection(groups.recent, title: "Recent", collapsed: $recentCollapsed, presentation: presentation)
+        }
+        if !groups.installed.isEmpty {
+            integratedSection(groups.installed, title: "Installed", collapsed: $installedCollapsed, presentation: presentation)
+        }
+        if !groups.ready.isEmpty && canRunGuests {
+            Section {
+                presentation.header(.init(title: "Ready to Install", count: groups.ready.count, collapsed: readyCollapsed,
+                                          toggle: { withAnimation(.easeInOut(duration: 0.28)) { readyCollapsed.toggle() } }))
+                if !readyCollapsed {
+                    ForEach(Array(groups.ready.enumerated()), id: \.element.id) { index, item in
+                        presentation.row(.init(name: item.name, subtitle: item.version, icon: item.icon,
+                                               active: false, enabled: busy == nil && switchRequest == nil,
+                                               last: index == groups.ready.count - 1,
+                                               open: item.install, manage: item.install, action: "Install"))
+                    }
+                }
+            }
+        }
+        if ZagHostLibrary.guests.isEmpty && canRunGuests && groups.ready.isEmpty {
             Section {
                 VStack(spacing: 12) {
                     Image(systemName: "square.stack.3d.up.fill").font(.largeTitle).foregroundStyle(.secondary)
@@ -319,7 +417,7 @@ struct ZagContainersView: View {
                     }
                 }.frame(maxWidth: .infinity).padding(.vertical)
             }
-        } else if !effectiveSearch.isEmpty && shownGuests.isEmpty && !ZagHostLibrary.guests.isEmpty {
+        } else if !effectiveSearch.isEmpty && shownGuests.isEmpty && groups.ready.isEmpty && !ZagHostLibrary.guests.isEmpty {
             Text(ZagRuntimeTextBridge.text("No matching apps")).foregroundStyle(.secondary)
         }
     }
@@ -337,24 +435,33 @@ struct ZagContainersView: View {
         }
     }
 
-    private func integratedRow(_ model: LCAppModel, last: Bool, presentation: ZagContainerPagePresentation) -> some View {
-        let name = model.appInfo.displayName() ?? "App"
+    private func integratedRow(_ model: LCAppModel, last: Bool, presentation: ZagContainerPagePresentation,
+                               update: ZagContainerCatalogItem? = nil) -> some View {
+        let name = ZagGuestPreferences.displayName(model)
         let active = activeProfile(model) != nil
         let enabled = canRunGuests && busy == nil && switchRequest == nil
-        let subtitle = [model.appInfo.version(), sizes[model.appInfo.relativeBundlePath ?? ""].map {
+        let version = update.map { ZagRuntimeTextBridge.text("{0} → {1}", model.appInfo.version() ?? "", $0.version) } ?? model.appInfo.version()
+        let signing = ZagGuestSigning.status(of: model, signer: presentation.signer)
+        let subtitle = [signing == .needsResigning ? ZagRuntimeTextBridge.text(signing.title) : nil, version, sizes[model.appInfo.relativeBundlePath ?? ""].map {
             ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
-        }, model.uiContainers.count > 1 ? "\(model.uiContainers.count) profiles" : nil].compactMap { $0 }.joined(separator: ", ")
+        }, model.uiContainers.count > 1 ? ZagRuntimeTextBridge.text("{0} profiles", String(model.uiContainers.count)) : nil].compactMap { $0 }.joined(separator: ", ")
         let open: () -> Void = {
             Task { await self.openGuest(model, profile: self.activeProfile(model) ?? model.uiDefaultDataFolder, link: nil) }
         }
         return presentation.row(.init(name: name, subtitle: subtitle,
                                       icon: AnyView(ZagGuestIcon(model: model, side: 62)),
                                       active: active, enabled: enabled, last: last,
-                                      open: open, manage: { focusedGuest = model.appInfo.relativeBundlePath }))
+                                      open: update?.install ?? open, manage: { focusedGuest = model.appInfo.relativeBundlePath },
+                                      action: update != nil ? "Update" : active ? "Resume" : "Open"))
             .contextMenu {
                 Button(action: open) {
                     Label(ZagRuntimeTextBridge.text(active ? "Resume" : "Open"), systemImage: "play")
                 }.disabled(!enabled)
+                if let update {
+                    Button(action: update.install) {
+                        Label(ZagRuntimeTextBridge.text("Update"), systemImage: "arrow.down.circle")
+                    }.disabled(!enabled)
+                }
                 if model.uiContainers.count > 1 {
                     Menu {
                         ForEach(model.uiContainers, id: \.folderName) { profile in
@@ -387,6 +494,37 @@ struct ZagContainersView: View {
                 } label: { EmptyView() }
                 .opacity(0).accessibilityHidden(true)
             }
+    }
+
+    /// Reads only the backup's validated manifest to find its app; nothing is
+    /// restored until the user confirms.
+    private func chooseRestore(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let manifest = try ZagDataArchive.manifest(of: url)
+            guard let model = ZagHostLibrary.guests.first(where: { $0.appInfo.bundleIdentifier() == manifest.bundleIdentifier }) else {
+                message = (ZagRuntimeTextBridge.text("Couldn’t Restore"),
+                           ZagRuntimeTextBridge.text("Install {0} in Containers first, then restore its backup.", manifest.bundleIdentifier))
+                return
+            }
+            restoreCandidate = .init(url: url, model: model, profile: manifest.profileName, created: manifest.created)
+        } catch {
+            message = (ZagRuntimeTextBridge.text("Couldn’t Restore"), error.localizedDescription)
+        }
+    }
+
+    private func restore(_ candidate: RestoreCandidate) async {
+        busy = ZagRuntimeTextBridge.text("Restoring…")
+        defer { busy = nil }
+        do {
+            let profile = try await ZagHostLibrary.restore(candidate.url, to: candidate.model)
+            message = (ZagRuntimeTextBridge.text("Backup Restored"),
+                       ZagRuntimeTextBridge.text("{0} now has the profile “{1}”.", ZagGuestPreferences.displayName(candidate.model), profile.name))
+            await refresh()
+        } catch {
+            message = (ZagRuntimeTextBridge.text("Couldn’t Restore"), error.localizedDescription)
+        }
     }
 
 	@ViewBuilder
@@ -725,6 +863,12 @@ struct ZagGuestDetailView: View {
 	@State private var busy: String?
 	@State private var profileSizes: [String: Int64] = [:]
 	@State private var switchRequest: ZagGuestSwitch.Request?
+    @State private var editingName = false
+    @State private var customName = ""
+    @State private var autoBackup = false
+    @State private var automaticBackups: [URL] = []
+    private var bundleFolder: String { model.appInfo.relativeBundlePath ?? "" }
+    private var totalSize: Int64? { profileSizes.isEmpty ? nil : profileSizes.values.reduce(0, +) }
 
 	var body: some View {
 		List {
@@ -732,8 +876,10 @@ struct ZagGuestDetailView: View {
 				HStack(spacing: 14) {
 					ZagGuestIcon(model: model, side: 72)
 					VStack(alignment: .leading, spacing: 3) {
-						Text(model.appInfo.displayName() ?? "App").font(.title3.bold())
-						Text("Version \(model.appInfo.version() ?? "?")").foregroundStyle(.secondary)
+						Text(ZagGuestPreferences.displayName(model)).font(.title3.bold())
+						Text([ZagRuntimeTextBridge.text("Version {0}", model.appInfo.version() ?? "?"),
+							  totalSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }]
+							.compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
 
 					}
 				}
@@ -782,6 +928,8 @@ struct ZagGuestDetailView: View {
 				Text(ZagRuntimeTextBridge.text("The default profile opens from the app’s Open button. Use the profile menu to manage its data."))
 			}
 
+			appSection
+
 			Section {
 				Button("Remove App, Keep Data", role: .destructive) { remove(keepData: true) }
 				Button("Remove App and All Data", role: .destructive) { confirmRemove = true }
@@ -790,12 +938,17 @@ struct ZagGuestDetailView: View {
 			}
 		}
 		.tint(presentation == nil ? Color.blue : Color.primary)
-		.navigationTitle(model.appInfo.displayName() ?? "App")
+		.navigationTitle(ZagGuestPreferences.displayName(model))
 		.navigationBarTitleDisplayMode(.inline)
 		.overlay {
 			if let busy { ProgressView(busy).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14)) }
 		}
-		.task { await loadSizes() }
+		.task {
+			autoBackup = ZagGuestPreferences.backsUpBeforeUpdate(bundleFolder)
+			automaticBackups = ZagHostLibrary.automaticBackups(model)
+			await loadSizes()
+		}
+		.modifier(ZagClosureModifier { nameAlert($0) })
 		.fileImporter(isPresented: $importing, allowedContentTypes: [UTType(filenameExtension: ZagDataArchive.fileExtension) ?? .data, .data]) { result in
 			if case .success(let url) = result { Task { await restore(url) } }
 		}
@@ -833,6 +986,62 @@ struct ZagGuestDetailView: View {
 		} message: { Text(message?.text ?? "") }
 	}
 
+
+    @ViewBuilder
+    private var appSection: some View {
+			Section {
+			if presentation?.signer != nil {
+				let signing = ZagGuestSigning.status(of: model, signer: presentation?.signer)
+				VStack(alignment: .leading, spacing: 3) {
+					Label(ZagRuntimeTextBridge.text(signing.title),
+						  systemImage: signing == .current ? "checkmark.seal" : signing == .needsResigning ? "exclamationmark.triangle" : "questionmark.circle")
+					Text(ZagRuntimeTextBridge.text(signing.detail)).font(.caption).foregroundStyle(.secondary)
+				}
+				if signing == .needsResigning, let source = presentation?.catalog.first(where: { $0.bundleIdentifier == model.appInfo.bundleIdentifier() }) {
+					Button(ZagRuntimeTextBridge.text("Re-sign Now"), action: source.install).disabled(!canRunGuests)
+				}
+			}
+			Button {
+				customName = ZagGuestPreferences.customName(bundleFolder) ?? ""
+				editingName = true
+			} label: {
+				HStack {
+						Text(ZagRuntimeTextBridge.text("Display Name")).foregroundStyle(.primary)
+						Spacer()
+						Text(ZagGuestPreferences.displayName(model)).foregroundStyle(.secondary)
+					}
+			}
+			Toggle(ZagRuntimeTextBridge.text("Back Up Before Updates"), isOn: Binding(
+				get: { autoBackup },
+				set: { autoBackup = $0; ZagGuestPreferences.setBacksUpBeforeUpdate($0, for: bundleFolder) }))
+			if !automaticBackups.isEmpty {
+				ForEach(automaticBackups, id: \.self) { url in
+					Button { ZagShare.present(url) } label: {
+						Label((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)?
+							.formatted(date: .abbreviated, time: .shortened) ?? url.lastPathComponent, systemImage: "clock.arrow.circlepath")
+					}
+				}
+			}
+		} header: {
+			Text(ZagRuntimeTextBridge.text("App"))
+		} footer: {
+			Text(ZagRuntimeTextBridge.text("Before an update is installed, every profile is backed up to Zag Store’s own storage. The newest three backups are kept. If the backup fails, the update is not installed."))
+		}
+    }
+
+    private func nameAlert<Content: View>(_ content: Content) -> some View {
+        content
+		.alert(ZagRuntimeTextBridge.text("Display Name"), isPresented: $editingName) {
+			TextField(model.appInfo.displayName() ?? "App", text: $customName)
+			Button(ZagRuntimeTextBridge.text("Save")) { ZagGuestPreferences.setCustomName(customName, for: bundleFolder); model.objectWillChange.send() }
+			if ZagGuestPreferences.customName(bundleFolder) != nil {
+				Button(ZagRuntimeTextBridge.text("Use App’s Name")) { ZagGuestPreferences.setCustomName(nil, for: bundleFolder); model.objectWillChange.send() }
+			}
+			Button(ZagRuntimeTextBridge.text("Cancel"), role: .cancel) {}
+		} message: {
+			Text(ZagRuntimeTextBridge.text("Shown in Containers only. The app itself is not changed."))
+		}
+    }
 
     private func integratedOpenPill(
         _ presentation: ZagContainerPagePresentation,
@@ -896,6 +1105,8 @@ struct ZagGuestDetailView: View {
 		ZagButton("Back Up", "square.and.arrow.up") { Task { await backup(container) } }
         ZagButton("Duplicate Profile", "plus.square.on.square") { Task { await duplicate(container) } }
             .disabled(!canRunGuests || busy != nil)
+        ZagButton("Clear Cache", "sparkles") { Task { await clearCaches(container) } }
+            .disabled(busy != nil)
         if #available(iOS 16.0, *), ZagGuestSwitch.running().contains(where: { $0.dataFolder == container.folderName }) {
             ZagButton("Close App", "xmark.circle") { closeProfile(container) }
         }
@@ -919,7 +1130,26 @@ struct ZagGuestDetailView: View {
                         Label(ZagRuntimeTextBridge.text(title), systemImage: (UserDefaults.standard.string(forKey: key) ?? "default") == mode ? "checkmark" : "rectangle")
                     }
                 }
+                Divider()
+                Button {
+                    ZagGuestPreferences.setWindowFrame(nil, profile: container.folderName)
+                } label: { Label(ZagRuntimeTextBridge.text("Reset Window Size and Position"), systemImage: "arrow.counterclockwise") }
+                .disabled(ZagGuestPreferences.windowFrame(profile: container.folderName) == nil)
             } label: { Label(ZagRuntimeTextBridge.text("Launch Window"), systemImage: "macwindow") }
+        }
+    }
+
+    private func clearCaches(_ container: LCContainer) async {
+        guard busy == nil else { return }
+        busy = ZagRuntimeTextBridge.text("Clearing Cache…")
+        defer { busy = nil }
+        do {
+            let freed = try await ZagHostLibrary.clearCaches(container)
+            message = (ZagRuntimeTextBridge.text("Cache Cleared"), ZagRuntimeTextBridge.text("{0} freed in “{1}”. Documents and settings were not changed.",
+                ByteCountFormatter.string(fromByteCount: freed, countStyle: .file), container.name))
+            await loadSizes()
+        } catch {
+            message = ("Couldn’t Complete", error.localizedDescription)
         }
     }
 
@@ -1059,4 +1289,11 @@ extension View {
 			Text(request.wrappedValue?.detail ?? "")
 		}
 	}
+}
+
+/// Applies a view-building closure as a modifier (keeps large bodies type-checkable).
+struct ZagClosureModifier<Output: View>: ViewModifier {
+    let transform: (AnyView) -> Output
+    init(_ transform: @escaping (AnyView) -> Output) { self.transform = transform }
+    func body(content: Content) -> some View { transform(AnyView(content)) }
 }

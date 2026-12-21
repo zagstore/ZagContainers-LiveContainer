@@ -17,6 +17,8 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) UIButton *zagMaximizeControl;
+@property(nonatomic, weak) UIVisualEffectView *zagChromeMaterial;
+@property(nonatomic, weak) UIView *zagChromeCapsule;
 @property(nonatomic) bool isAppTerminationRequested;
 @end
 
@@ -106,20 +108,22 @@
                                                        selector:@selector(maximizeWindow) label:(_isMaximized ? @"Restore Window" : @"Full Screen")];
         UIButton *close = [self zagWindowButtonWithImage:[self zagChromeImage:@"xmark"] tint:UIColor.labelColor
                                                selector:@selector(zagCloseWindow) label:@"Close"];
-        UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[minimize, self.zagMaximizeControl, close]];
+        // Build 84: window options (size, snapping, scale) one tap away.
+        UIButton *options = [self zagWindowButtonWithImage:[self zagChromeImage:@"ellipsis"] tint:UIColor.labelColor
+                                                 selector:nil label:@"Window Options"];
+        __weak typeof(self) weakOptions = self;
+        options.menu = [UIMenu menuWithChildren:@[[UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+            completion(weakOptions ? [weakOptions zagWindowMenu].children : @[]);
+        }]]];
+        options.showsMenuAsPrimaryAction = YES;
+        UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[options, minimize, self.zagMaximizeControl, close]];
         controls.axis = UILayoutConstraintAxisHorizontal;
         controls.distribution = UIStackViewDistributionFillEqually;
         controls.alignment = UIStackViewAlignmentFill;
         controls.spacing = 0;
-        controls.frame = CGRectMake(0, 0, 132, 44);
-        controls.backgroundColor = UIColor.secondarySystemFillColor;
-        controls.layer.cornerRadius = 22;
-        controls.layer.cornerCurve = kCACornerCurveContinuous;
-        controls.clipsToBounds = YES;
-        [controls.widthAnchor constraintEqualToConstant:132].active = YES;
-        [controls.heightAnchor constraintEqualToConstant:44].active = YES;
-        [controls setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        barButtonItems = @[[[UIBarButtonItem alloc] initWithCustomView:controls]];
+        CGFloat capsuleWidth = 44 * controls.arrangedSubviews.count;
+        UIView *capsule = [self zagGlassCapsuleWithContent:controls width:capsuleWidth];
+        barButtonItems = @[[[UIBarButtonItem alloc] initWithCustomView:capsule]];
     }
     if(!LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
@@ -194,6 +198,138 @@
     return button;
 }
 
+// Build 84 Liquid Glass capsule. iOS 26: native interactive glass. Earlier
+// versions: a thin system material. Reduce Transparency: an opaque fill with a
+// hairline, so symbols keep full contrast over any guest content.
+- (UIView *)zagGlassCapsuleWithContent:(UIView *)content width:(CGFloat)width {
+    UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 44)];
+    capsule.layer.cornerRadius = 22;
+    capsule.layer.cornerCurve = kCACornerCurveContinuous;
+    capsule.clipsToBounds = YES;
+    UIVisualEffectView *material = [[UIVisualEffectView alloc] initWithEffect:nil];
+    material.frame = capsule.bounds;
+    material.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    material.userInteractionEnabled = NO;
+    [capsule addSubview:material];
+    content.frame = capsule.bounds;
+    content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [capsule addSubview:content];
+    [capsule.widthAnchor constraintEqualToConstant:width].active = YES;
+    [capsule.heightAnchor constraintEqualToConstant:44].active = YES;
+    [capsule setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    capsule.accessibilityIdentifier = @"zag-window-controls";
+    self.zagChromeMaterial = material;
+    self.zagChromeCapsule = capsule;
+    [self zagApplyChromeMaterial];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagApplyChromeMaterial)
+                                               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+    return capsule;
+}
+
+- (void)zagApplyChromeMaterial {
+    UIVisualEffectView *material = self.zagChromeMaterial;
+    UIView *capsule = self.zagChromeCapsule;
+    if (!material || !capsule) return;
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        material.effect = nil;
+        capsule.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+        capsule.layer.borderColor = UIColor.separatorColor.CGColor;
+        return;
+    }
+    capsule.backgroundColor = UIColor.clearColor;
+    capsule.layer.borderWidth = 0;
+    if (@available(iOS 26.0, *)) {
+        UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+        glass.interactive = YES;
+        material.effect = glass;
+    } else {
+        material.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+        capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+        capsule.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (LCSharedUtils.isIntegratedZagStore) [self zagApplyChromeMaterial];
+}
+
+// Per-profile geometry, as fractions of the available area (Build 84). Kept
+// in the Store's preferences only; the guest never reads or writes it.
+- (NSString *)zagGeometryKey {
+    if (!self.dataUUID.length || ![[NSUUID alloc] initWithUUIDString:self.dataUUID]) return nil;
+    return self.dataUUID;
+}
+
+- (void)zagSaveGeometry {
+    NSString *profile = [self zagGeometryKey];
+    if (!profile || self.isAppTerminationRequested) return;
+    [ZagWindowGeometryBridge saveFrame:self.view.frame available:[self zagAvailableFrame]
+                             maximized:self.isMaximized profile:profile];
+}
+
+- (BOOL)zagRestoredGeometry:(CGRect *)frame maximized:(BOOL *)maximized {
+    NSString *profile = [self zagGeometryKey];
+    if (!profile) return NO;
+    CGRect safe = [self zagAvailableFrame];
+    CGRect stored = CGRectNull;
+    BOOL max = NO;
+    if (![ZagWindowGeometryBridge restoreFrame:&stored maximized:&max available:safe profile:profile]) return NO;
+    *frame = [self zagClampedFrame:stored];
+    *maximized = max;
+    return YES;
+}
+
+// Phones: top and bottom halves. Wide layouts: left and right halves. A drag
+// that ends with the title bar within 24 pt of an edge snaps to that half.
+- (void)zagSnapAfterDrag {
+    CGRect safe = [self zagAvailableFrame];
+    CGRect frame = self.view.frame;
+    const CGFloat margin = 24;
+    NSInteger preset = -1;
+    if (CGRectGetWidth(safe) >= 650) {
+        if (CGRectGetMinX(frame) <= CGRectGetMinX(safe) + margin) preset = 2;
+        else if (CGRectGetMaxX(frame) >= CGRectGetMaxX(safe) - margin) preset = 3;
+    } else {
+        if (CGRectGetMinY(frame) <= CGRectGetMinY(safe) + margin) preset = 2;
+        else if (CGRectGetMaxY(frame) >= CGRectGetMaxY(safe) - margin) preset = 3;
+    }
+    if (preset >= 0) {
+        UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
+        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            [self zagApplyWindowPreset:preset];
+        } completion:nil];
+    }
+    [self zagSaveGeometry];
+}
+
+// Refit after the host rotates or resizes: a maximized window fills the new
+// area; a floating one keeps its relative place, clamped inside it.
+- (void)zagHostGeometryChanged {
+    if (!self.view.superview || self.isAppTerminationRequested) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGRect safe = [self zagAvailableFrame];
+        if (CGRectIsEmpty(safe)) return;
+        CGRect target;
+        BOOL maximized = NO;
+        if (self.isMaximized) target = safe;
+        else if ([self zagRestoredGeometry:&target maximized:&maximized]) target = maximized ? safe : target;
+        else target = [self zagClampedFrame:self.view.frame];
+        if (CGRectEqualToRect(target, self.view.frame)) return;
+        [UIView performWithoutAnimation:^{
+            self.view.frame = target;
+            [self.view layoutIfNeeded];
+        }];
+        self.appSceneVC.shouldSkipDebounceOnce = YES;
+        [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
+            settings.peripheryInsets = UIEdgeInsetsZero;
+            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+        }];
+    });
+}
+
 - (void)setupDecoratedView {
     CGFloat navBarHeight = 44;
     BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIApp.statusBarOrientation);
@@ -203,6 +339,14 @@
     
     if (LCSharedUtils.isIntegratedZagStore) {
         frame = [self zagInitialWindowFrame];
+        CGRect remembered = CGRectNull;
+        BOOL rememberedMaximized = NO;
+        if ([self zagRestoredGeometry:&remembered maximized:&rememberedMaximized]) {
+            frame = remembered;
+            if (rememberedMaximized) _isMaximized = YES;
+        }
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagHostGeometryChanged)
+                                                   name:UIDeviceOrientationDidChangeNotification object:nil];
         CGRect safe = [self zagAvailableFrame];
         if (_isMaximized && CGRectGetWidth(safe) > 0 && CGRectGetHeight(safe) > 0) {
             self.originalFrame = CGRectMake((frame.origin.x - safe.origin.x) / safe.size.width,
@@ -400,6 +544,8 @@
     [self updateOriginalFrame];
     [self.zagMaximizeControl setImage:[self zagChromeImage:@"arrow.up.left.and.arrow.down.right"] forState:UIControlStateNormal];
     self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Full Screen", nil);
+    if (preset == 4) [ZagWindowGeometryBridge forgetProfile:[self zagGeometryKey] ?: @""];
+    else [self zagSaveGeometry];
     self.appSceneVC.shouldSkipDebounceOnce = YES;
     [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
         settings.peripheryInsets = UIEdgeInsetsZero;
@@ -519,6 +665,7 @@
     if (!expanding) [self updateOriginalFrame];
     [self.zagMaximizeControl setImage:[self zagChromeImage:(expanding ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] forState:UIControlStateNormal];
     self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(expanding ? @"Restore Window" : @"Full Screen", nil);
+    [self zagSaveGeometry];
     // Use the actual, newly laid-out guest view dimensions in the existing
     // scene resize pipeline. Leave host geometry untouched by this callback.
     self.appSceneVC.shouldSkipDebounceOnce = YES;
@@ -800,6 +947,7 @@
         frame.origin.x += point.x;
         frame.origin.y += point.y;
         self.view.frame = [self zagClampedFrame:frame];
+        if (sender.state == UIGestureRecognizerStateEnded) [self zagSnapAfterDrag];
     } else {
         self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
     }
@@ -817,6 +965,7 @@
     frame.size.height = MAX(50, frame.size.height + point.y);
     self.view.frame = LCSharedUtils.isIntegratedZagStore ? [self zagClampedFrame:frame] : frame;
     [self updateOriginalFrame];
+    if (LCSharedUtils.isIntegratedZagStore && sender.state == UIGestureRecognizerStateEnded) [self zagSaveGeometry];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {

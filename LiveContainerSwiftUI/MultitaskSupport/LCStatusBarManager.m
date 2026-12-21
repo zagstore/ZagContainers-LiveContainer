@@ -14,7 +14,9 @@
         [self.nativeWindowViewController handleStatusBarTapAction:action];
         return;
     }
-    BOOL handledByVirtualWindow = [MultitaskDockManager.shared.windowHostingView handleStatusBarTapAction:action];
+    // Never create the dock just to route a Store status-bar tap (Build 84).
+    MultitaskDockManager *dock = MultitaskDockManager.existingShared;
+    BOOL handledByVirtualWindow = dock && [dock.windowHostingView handleStatusBarTapAction:action];
     if(!handledByVirtualWindow) {
         [super handleTapAction:action];
     }
