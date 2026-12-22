@@ -78,7 +78,12 @@ import UIKit
 		let panel = hosting(ZagWindowOptions(
 			layout: vc.isMaximized ? 0 : nil, wide: wide, scale: Double(vc.scaleRatio),
 			applyLayout: { [weak vc] index in dismiss(); vc?.zagApplyWindowPreset(index) },
-			setScale: { [weak vc] scale in vc?.zagSetScale(CGFloat(scale)); dismiss(); if let vc { showOptions(for: vc) } }))
+			setScale: { [weak vc] scale in vc?.zagSetScale(CGFloat(scale)); dismiss(); if let vc { showOptions(for: vc) } },
+			pip: ZagPictureInPicture.isSupported
+				? .init(active: ZagPictureInPicture.isActive(vc), otherWindow: ZagPictureInPicture.otherActiveTitle(than: vc),
+						running: vc.appSceneVC.isAppRunning)
+				: nil,
+			togglePiP: { [weak vc] in dismiss(); if let vc { ZagPictureInPicture.toggle(vc) } }))
 		let width = min(400, window.bounds.width - 24)
 		let size = panel.sizeThatFits(CGSize(width: width, height: window.bounds.height))
 		let top = window.safeAreaInsets.top + (vc.isMaximized ? 56 : 8)

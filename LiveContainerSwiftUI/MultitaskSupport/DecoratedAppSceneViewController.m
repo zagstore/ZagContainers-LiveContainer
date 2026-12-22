@@ -967,6 +967,7 @@
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    if (@available(iOS 16.0, *)) [PiPManager.shared guestEnded:vc];
     BOOL skipTerminationScreen = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
     if (LCSharedUtils.isIntegratedZagStore && !isManual) {
@@ -1250,6 +1251,7 @@
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
+    if (LCSharedUtils.isIntegratedZagStore) [ZagPictureInPicture windowBecameFront:self];
     // FIXME: how to bring view to front when touching the passthrough view?
     [self.view.superview bringSubviewToFront:self.view];
 }

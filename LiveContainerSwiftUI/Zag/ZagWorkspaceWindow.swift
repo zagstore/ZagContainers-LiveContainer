@@ -147,7 +147,17 @@ struct ZagWindowOptions: View {
 	let scale: Double
 	var applyLayout: (Int) -> Void = { _ in }
 	var setScale: (Double) -> Void = { _ in }
+	/// Picture in Picture: nil when this device doesn't support it.
+	var pip: PiPState? = nil
+	var togglePiP: () -> Void = {}
 	@Environment(\.zagTheme) private var theme
+
+	struct PiPState {
+		var active: Bool
+		/// Another window shown in Picture in Picture now.
+		var otherWindow: String?
+		var running: Bool
+	}
 
 	static let scales: [Double] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
 
@@ -178,6 +188,10 @@ struct ZagWindowOptions: View {
 				.accessibilityElement(children: .contain)
 				.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Content Scale")))
 			}
+			if let pip {
+				Divider()
+				pipRow(pip)
+			}
 		}
 		.padding(18)
 		.frame(maxWidth: 400)
@@ -199,6 +213,30 @@ struct ZagWindowOptions: View {
 		.buttonStyle(.plain)
 		.accessibilityLabel(Text(title))
 		.accessibilityAddTraits(selected ? .isSelected : [])
+	}
+
+	private func pipRow(_ pip: PiPState) -> some View {
+		VStack(alignment: .leading, spacing: 6) {
+			Button(action: togglePiP) {
+				Label(ZagRuntimeTextBridge.text(pip.active ? "Stop Picture in Picture" : "Picture in Picture"),
+					  systemImage: pip.active ? "pip.exit" : "pip.enter")
+					.font(.subheadline.weight(.semibold))
+					.frame(maxWidth: .infinity, alignment: .leading)
+					.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			.foregroundStyle(theme)
+			.disabled(!pip.running && !pip.active)
+			.accessibilityIdentifier("zag-window-pip")
+			Text(caption(pip)).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+		}
+	}
+
+	private func caption(_ pip: PiPState) -> String {
+		if let other = pip.otherWindow, !pip.active {
+			return ZagRuntimeTextBridge.text("{0} is in Picture in Picture now. Starting it here replaces it.", other)
+		}
+		return ZagRuntimeTextBridge.text("Keeps this app visible over other apps after you leave Zag Store. Picture in Picture only shows the app; to use it, return to Zag Store.")
 	}
 
 	private func stepButton(_ symbol: String, _ label: String, enabled: Bool, action: @escaping () -> Void) -> some View {

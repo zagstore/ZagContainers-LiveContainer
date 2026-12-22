@@ -283,6 +283,11 @@ struct ZagWorkspaceDashboard: View {
 					} icon: { Image(systemName: "rectangle.on.rectangle") }
 				}
 				.padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 52)
+				if ZagPictureInPicture.isSupported {
+					Divider().padding(.leading, 52)
+					ZagAutomaticPiPToggle()
+						.padding(.horizontal, 16).padding(.vertical, 8).frame(minHeight: 52)
+				}
 				Divider().padding(.leading, 52)
 				Button { confirmReset = true } label: {
 					HStack {
@@ -545,6 +550,24 @@ struct ZagWorkspaceDashboard: View {
 			.buttonStyle(.plain)
 			.zagPane(radius: 22)
 			.padding(.horizontal, 16)
+		}
+	}
+}
+
+
+/// Containers setting: Picture in Picture when leaving Zag Store.
+@available(iOS 16.0, *)
+struct ZagAutomaticPiPToggle: View {
+	@State private var on = ZagPictureInPicture.automatic
+	var body: some View {
+		Toggle(isOn: Binding(get: { on }, set: { on = $0; ZagPictureInPicture.automatic = $0 })) {
+			Label {
+				VStack(alignment: .leading, spacing: 2) {
+					Text(ZagRuntimeTextBridge.text("Picture in Picture When Leaving"))
+					Text(ZagRuntimeTextBridge.text("The front window continues in Picture in Picture when you leave Zag Store. It only shows the app; return to Zag Store to use it."))
+						.font(.footnote).foregroundStyle(.secondary)
+				}
+			} icon: { Image(systemName: "pip") }
 		}
 	}
 }

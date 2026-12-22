@@ -774,6 +774,9 @@ class AppInfoProvider {
         if let superview = view.superview {
             superview.bringSubviewToFront(view)
         }
+        if isIntegratedHost, let decorated = view._viewDelegate() as? DecoratedAppSceneViewController {
+            ZagPictureInPicture.windowBecameFront(decorated)
+        }
         if let windowSuperview = window.superview {
             windowSuperview.bringSubviewToFront(window)
         }
