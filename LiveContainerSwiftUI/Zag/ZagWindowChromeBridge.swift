@@ -45,21 +45,18 @@ import UIKit
 
 	// MARK: Floating window bar
 
-	@objc public static func titleView(for vc: DecoratedAppSceneViewController) -> UIView {
-		let view = hosting(ZagWindowTitleChipHost(window: vc))
-		view.accessibilityIdentifier = "zag-window-title"
-		let size = view.sizeThatFits(CGSize(width: 220, height: 44))
-		view.frame = CGRect(x: 0, y: 0, width: min(max(size.width, 120), 220), height: 44)
+	/// Build 88: the guest's icon and the signature-Z sliders (right group).
+	@objc public static func toolsView(for vc: DecoratedAppSceneViewController) -> UIView {
+		let view = hosting(ZagWindowToolsHost(window: vc, pill: false))
+		view.accessibilityIdentifier = "zag-window-tools"
+		view.frame = CGRect(x: 0, y: 0, width: 92, height: 44)
 		return view
 	}
 
 	// MARK: Collapsed full-screen pill
 
 	@objc public static func pill(for vc: DecoratedAppSceneViewController) -> UIView {
-		let view = hosting(ZagWindowPill(name: name(vc), icon: icon(vc)) { [weak vc] in
-			guard let vc else { return }
-			showOptions(for: vc)
-		})
+		let view = hosting(ZagWindowToolsHost(window: vc, pill: true))
 		view.accessibilityIdentifier = "zag-window-pill"
 		return view
 	}
@@ -79,12 +76,9 @@ import UIKit
 		let wide = vc.view.superview.map { $0.bounds.width >= 650 } ?? false
 		let dismiss: () -> Void = { [weak overlay] in overlay?.removeFromSuperview() }
 		let panel = hosting(ZagWindowOptions(
-			layout: vc.isMaximized ? 0 : nil, wide: wide, scale: Double(vc.scaleRatio), targets: targets(excluding: vc),
+			layout: vc.isMaximized ? 0 : nil, wide: wide, scale: Double(vc.scaleRatio),
 			applyLayout: { [weak vc] index in dismiss(); vc?.zagApplyWindowPreset(index) },
-			setScale: { [weak vc] scale in vc?.zagSetScale(CGFloat(scale)); dismiss(); if let vc { showOptions(for: vc) } },
-			switchTo: { id in dismiss(); ZagWorkspaceRuntime.bringToFront(id) },
-			minimize: { [weak vc] in dismiss(); vc?.minimizeWindow() },
-			close: { [weak vc] in dismiss(); vc?.appSceneVC.zagClose() }))
+			setScale: { [weak vc] scale in vc?.zagSetScale(CGFloat(scale)); dismiss(); if let vc { showOptions(for: vc) } }))
 		let width = min(400, window.bounds.width - 24)
 		let size = panel.sizeThatFits(CGSize(width: width, height: window.bounds.height))
 		let top = window.safeAreaInsets.top + (vc.isMaximized ? 56 : 8)
@@ -147,18 +141,27 @@ import UIKit
 	}
 }
 
-/// The title chip reads the live session list when its menu opens.
+/// The tools group reads the live session list when its menu opens.
 @available(iOS 16.0, *)
-private struct ZagWindowTitleChipHost: View {
+private struct ZagWindowToolsHost: View {
 	weak var window: DecoratedAppSceneViewController?
+	let pill: Bool
 	@ObservedObject private var dock = MultitaskDockManager.shared
 	var body: some View {
 		if let window {
-			ZagWindowTitleChip(
-				name: ZagWindowChromeNames.name(window), profile: ZagWindowChromeNames.profile(window), icon: ZagWindowChromeNames.icon(window),
-				targets: dock.apps.count > 1 ? ZagWindowChrome.targets(excluding: window) : [],
-				switchTo: { ZagWorkspaceRuntime.bringToFront($0) },
-				options: { [weak window] in if let window { ZagWindowChrome.showOptions(for: window) } })
+			let name = ZagWindowChromeNames.name(window), profile = ZagWindowChromeNames.profile(window)
+			let targets = dock.apps.count > 1 ? ZagWindowChrome.targets(excluding: window) : []
+			let options: () -> Void = { [weak window] in if let window { ZagWindowChrome.showOptions(for: window) } }
+			if pill {
+				ZagWindowPill(name: name, icon: ZagWindowChromeNames.icon(window), profile: profile, targets: targets,
+							  switchTo: { ZagWorkspaceRuntime.bringToFront($0) }, overview: { ZagWindowChrome.presentOverview() }, action: options,
+							  close: { [weak window] in window?.zagCloseWindow() },
+							  minimize: { [weak window] in window?.minimizeWindow() },
+							  restore: { [weak window] in window?.maximizeWindow() })
+			} else {
+				ZagWindowTools(name: name, profile: profile, icon: ZagWindowChromeNames.icon(window), targets: targets,
+							   switchTo: { ZagWorkspaceRuntime.bringToFront($0) }, overview: { ZagWindowChrome.presentOverview() }, options: options)
+			}
 		}
 	}
 }

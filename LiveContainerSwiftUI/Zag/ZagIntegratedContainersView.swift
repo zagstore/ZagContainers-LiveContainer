@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 import UIKit
 
 @MainActor
-private enum ZagIntegratedRuntimeBootstrap {
+enum ZagIntegratedRuntimeBootstrap {
 	private(set) static var loaded = false
 
 	static func loadInventory() {

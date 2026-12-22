@@ -82,6 +82,8 @@ struct ZagGuestActions {
 	var delete: (String) -> Void = { _ in }
 	var newProfile: () -> Void = {}
 	var restore: () -> Void = {}
+	/// Build 88: Add to Home Screen (nil: the default profile).
+	var addToHomeScreen: (String?) -> Void = { _ in }
 }
 
 // MARK: App home (design 02)
@@ -167,6 +169,12 @@ struct ZagGuestHome: View {
 				.disabled(!snapshot.canRun || snapshot.busy)
 				.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Open Profile")))
 			}
+			Button { actions.addToHomeScreen(nil) } label: {
+				Image(systemName: "plus.app").font(.body.weight(.semibold)).frame(width: 50, height: 50).zagGlass(Circle())
+			}
+			.buttonStyle(.plain)
+			.disabled(!snapshot.canRun)
+			.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Add to Home Screen")))
 		}
 	}
 
@@ -554,6 +562,7 @@ struct ZagGuestProfilesView: View {
 			Button { actions.rename(profile.id) } label: { Label(ZagRuntimeTextBridge.text("Rename"), systemImage: "pencil") }
 			Button { actions.duplicate(profile.id) } label: { Label(ZagRuntimeTextBridge.text("Duplicate"), systemImage: "plus.square.on.square") }
 				.disabled(locked)
+			Button { actions.addToHomeScreen(profile.id) } label: { Label(ZagRuntimeTextBridge.text("Add to Home Screen"), systemImage: "plus.app") }
 		}
 		Section {
 			Picker(selection: Binding(get: { profile.windowMode }, set: { actions.setWindowMode(profile.id, $0) })) {

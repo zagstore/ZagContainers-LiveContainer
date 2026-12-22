@@ -49,6 +49,18 @@
         NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:[@"ZagStore.containerWindowMode." stringByAppendingString:dataUUID]];
         if ([mode isEqualToString:@"full"]) _isMaximized = YES;
         else if ([mode isEqualToString:@"floating"] || [mode isEqualToString:@"compact"]) _isMaximized = NO;
+        // Build 88: a Home Screen or Shortcuts launch may choose full screen
+        // or floating for this one opening. Read once, for this profile only,
+        // and only shortly after the launch asked for it.
+        NSDictionary *once = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"ZagStore.launchWindowOverride"];
+        if (once) {
+            [NSUserDefaults.standardUserDefaults removeObjectForKey:@"ZagStore.launchWindowOverride"];
+            NSDate *date = [once[@"date"] isKindOfClass:NSDate.class] ? once[@"date"] : nil;
+            if ([once[@"folder"] isEqual:dataUUID] && date && fabs(date.timeIntervalSinceNow) < 20) {
+                if ([once[@"mode"] isEqual:@"full"]) _isMaximized = YES;
+                else if ([once[@"mode"] isEqual:@"floating"]) _isMaximized = NO;
+            }
+        }
     }
     _appSceneVC = [[AppSceneViewController alloc] initWithBundleId:bundleId dataUUID:dataUUID delegate:self launchURL:launchURL];
     self.title = windowName;
@@ -106,55 +118,60 @@
     
     NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton];
     if (LCSharedUtils.isIntegratedZagStore) {
-        // One deliberately measured public UIKit control, rather than three
-        // bar items that compete for the title's width and glass margins.
-        // Zag window chrome uses neutral, uncircled glyphs in a single capsule.
-        // Build 87: one group of four controls in one custom view. On iOS 26
-        // and later the bar's own Liquid Glass is the group's only glass (our
-        // capsule adds none there; it used to add a second, nested panel).
-        // Separate native items would let the bar fold them into an overflow
-        // menu in a narrow window, hiding Close. Earlier versions keep one
-        // material capsule of our own, since their bar has no glass.
-        NSString *maxName = _isMaximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right";
-        UIButton *minimize = [self zagWindowButtonWithImage:[self zagChromeImage:@"minus"] tint:UIColor.labelColor
-                                                  selector:@selector(minimizeWindow) label:@"Minimize"];
-        self.zagMaximizeControl = [self zagWindowButtonWithImage:[self zagChromeImage:maxName] tint:UIColor.labelColor
-                                                       selector:@selector(maximizeWindow) label:(_isMaximized ? @"Restore Window" : @"Full Screen")];
-        UIButton *close = [self zagWindowButtonWithImage:[self zagChromeImage:@"xmark"] tint:UIColor.labelColor
-                                               selector:@selector(zagCloseWindow) label:@"Close"];
-        UIButton *options = [self zagWindowButtonWithImage:[self zagOptionsImage] tint:UIColor.labelColor
-                                                 selector:@selector(zagShowOptions) label:@"Window Options"];
-        UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[options, minimize, self.zagMaximizeControl, close]];
-        controls.axis = UILayoutConstraintAxisHorizontal;
-        controls.distribution = UIStackViewDistributionFillEqually;
-        controls.alignment = UIStackViewAlignmentFill;
-        controls.spacing = 0;
-        UIView *capsule = [self zagGlassCapsuleWithContent:controls width:44 * controls.arrangedSubviews.count];
-        capsule.accessibilityIdentifier = @"zag-window-controls";
-        [capsule setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        [capsule.widthAnchor constraintEqualToConstant:44 * controls.arrangedSubviews.count].active = YES;
+        // Build 88: two groups at the window's edges, the middle left free to
+        // drag. Left: Close, Minimise and Maximise/Restore as standalone
+        // traffic-light circles on the header (no capsule or panel behind
+        // them), each with a 44 pt touch target. Right: the guest's own icon
+        // (switch session) and the signature-Z sliders (layout and scale), in
+        // one glass capsule. Both are bar subviews, so iOS 26 neither adds a
+        // second glass nor folds them into an overflow menu.
+        UIButton *close = [self zagTrafficLightWithColor:UIColor.systemRedColor symbol:@"xmark"
+                                                selector:@selector(zagCloseWindow) label:@"Close"];
+        UIButton *minimize = [self zagTrafficLightWithColor:UIColor.systemYellowColor symbol:@"minus"
+                                                   selector:@selector(minimizeWindow) label:@"Minimize"];
+        self.zagMaximizeControl = [self zagTrafficLightWithColor:UIColor.systemGreenColor symbol:@"plus"
+                                                       selector:@selector(maximizeWindow) label:@"Full Screen"];
+        [self zagShowMaximizeState:_isMaximized];
+        UIStackView *lights = [[UIStackView alloc] initWithArrangedSubviews:@[close, minimize, self.zagMaximizeControl]];
+        lights.axis = UILayoutConstraintAxisHorizontal;
+        lights.distribution = UIStackViewDistributionFillEqually;
+        lights.spacing = 0;
+        lights.translatesAutoresizingMaskIntoConstraints = NO;
+        lights.accessibilityIdentifier = @"zag-window-lights";
+        [lights setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         barButtonItems = @[];
-        [self.navigationBar addSubview:capsule];
+        [self.navigationBar addSubview:lights];
         [NSLayoutConstraint activateConstraints:@[
-            [capsule.trailingAnchor constraintEqualToAnchor:self.navigationBar.trailingAnchor constant:-4],
-            [capsule.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor]]];
-        // Build 85: the app and profile chip, separate from the guest's own bar.
+            [lights.leadingAnchor constraintEqualToAnchor:self.navigationBar.leadingAnchor constant:4],
+            [lights.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor],
+            [lights.heightAnchor constraintEqualToConstant:44],
+            [lights.widthAnchor constraintEqualToConstant:44 * 3]]];
         if (@available(iOS 16.0, *)) {
-            // Build 87: the chip and the controls are laid out by the bar
-            // itself, 4 pt from the window's edges, each in one glass
-            // capsule. Bar items would get a second glass on iOS 26 and could
-            // be folded into an overflow menu in a narrow window. The chip
-            // gives way first; the controls are never compressed.
-            UIView *chip = [ZagWindowChrome titleViewFor:self];
-            UIView *chipCapsule = [self zagGlassCapsuleWithContent:chip width:MAX(chip.frame.size.width, 44)];
-            chipCapsule.accessibilityIdentifier = @"zag-window-chip";
-            [chipCapsule setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-            [self.navigationBar addSubview:chipCapsule];
+            UIView *tools = [ZagWindowChrome toolsViewFor:self];
+            UIView *capsule = [self zagGlassCapsuleWithContent:tools width:92];
+            capsule.accessibilityIdentifier = @"zag-window-controls";
+            [capsule setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+            [self.navigationBar addSubview:capsule];
             [NSLayoutConstraint activateConstraints:@[
-                [chipCapsule.leadingAnchor constraintEqualToAnchor:self.navigationBar.leadingAnchor constant:4],
-                [chipCapsule.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor],
-                [chipCapsule.trailingAnchor constraintLessThanOrEqualToAnchor:capsule.leadingAnchor constant:-8],
-                [chipCapsule.widthAnchor constraintGreaterThanOrEqualToConstant:44]]];
+                [capsule.trailingAnchor constraintEqualToAnchor:self.navigationBar.trailingAnchor constant:-4],
+                [capsule.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor],
+                [capsule.widthAnchor constraintEqualToConstant:92],
+                // The middle stays free for dragging the window.
+                [capsule.leadingAnchor constraintGreaterThanOrEqualToAnchor:lights.trailingAnchor constant:44]]];
+            // An invisible surface between the groups. On iOS 26 an empty
+            // part of the bar hit-tests to nothing, so a touch there would
+            // reach the guest instead of the bar's move gesture.
+            UIView *dragArea = [UIView new];
+            dragArea.translatesAutoresizingMaskIntoConstraints = NO;
+            dragArea.backgroundColor = UIColor.clearColor;
+            dragArea.accessibilityIdentifier = @"zag-window-drag-area";
+            dragArea.isAccessibilityElement = NO;
+            [self.navigationBar insertSubview:dragArea atIndex:0];
+            [NSLayoutConstraint activateConstraints:@[
+                [dragArea.leadingAnchor constraintEqualToAnchor:lights.trailingAnchor],
+                [dragArea.trailingAnchor constraintEqualToAnchor:capsule.leadingAnchor],
+                [dragArea.topAnchor constraintEqualToAnchor:self.navigationBar.topAnchor],
+                [dragArea.bottomAnchor constraintEqualToAnchor:self.navigationBar.bottomAnchor]]];
             self.navigationItem.titleView = [UIView new];
         }
     }
@@ -213,36 +230,54 @@
                                            CGRectGetMidY(safe) - h / 2, w, h)];
 }
 
-- (UIImage *)zagChromeImage:(NSString *)name {
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
-    return [[UIImage systemImageNamed:name] imageWithConfiguration:config];
-}
-
-// Build 87: Zag Store's signature-Z sliders (the zag.sliders symbol in the
-// Store's asset catalogue), the same glyph as the Store's navigation tools.
-- (UIImage *)zagOptionsImage {
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
-    UIImage *image = [UIImage imageNamed:@"zag.sliders" inBundle:NSBundle.mainBundle withConfiguration:config];
-    return image ?: [self zagChromeImage:@"slider.horizontal.3"];
-}
-
+// Build 88: green shows plus to fill the screen and two overlapping
+// windows to restore (no diagonal arrows).
 - (void)zagShowMaximizeState:(BOOL)maximized {
-    UIImage *image = [self zagChromeImage:(maximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")];
     NSString *label = NSLocalizedString(maximized ? @"Restore Window" : @"Full Screen", nil);
-    [self.zagMaximizeControl setImage:image forState:UIControlStateNormal];
+    [self.zagMaximizeControl setImage:[self zagTrafficSymbol:(maximized ? @"square.on.square" : @"plus")] forState:UIControlStateNormal];
     self.zagMaximizeControl.accessibilityLabel = label;
 }
 
-- (UIButton *)zagWindowButtonWithImage:(UIImage *)image tint:(UIColor *)tint
-                             selector:(SEL)selector label:(NSString *)label {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    [button setImage:image forState:UIControlStateNormal];
-    button.tintColor = tint;
-    button.backgroundColor = UIColor.clearColor;
+- (UIImage *)zagTrafficSymbol:(NSString *)name {
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:11.0 weight:UIImageSymbolWeightBold];
+    return [[UIImage systemImageNamed:name] imageWithConfiguration:config];
+}
+
+// Build 88: a traffic-light circle. 26 pt of colour inside a 44 pt invisible
+// touch target; the symbol is always shown (not colour alone) in a dark ink
+// that keeps contrast on red, yellow and green in light and dark mode; a
+// hairline ring separates the circle from any guest content behind it.
+- (UIButton *)zagTrafficLightWithColor:(UIColor *)color symbol:(NSString *)symbol
+                              selector:(SEL)selector label:(NSString *)label {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    config.contentInsets = NSDirectionalEdgeInsetsZero;
+    button.configuration = config;
+    UIView *circle = [[UIView alloc] init];
+    circle.translatesAutoresizingMaskIntoConstraints = NO;
+    circle.userInteractionEnabled = NO;
+    circle.backgroundColor = color;
+    circle.layer.cornerRadius = 13;
+    circle.layer.borderWidth = 0.5;
+    circle.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.22].CGColor;
+    circle.accessibilityIdentifier = @"zag-traffic-circle";
+    [button insertSubview:circle atIndex:0];
+    [NSLayoutConstraint activateConstraints:@[
+        [circle.centerXAnchor constraintEqualToAnchor:button.centerXAnchor],
+        [circle.centerYAnchor constraintEqualToAnchor:button.centerYAnchor],
+        [circle.widthAnchor constraintEqualToConstant:26],
+        [circle.heightAnchor constraintEqualToConstant:26]]];
+    [button setImage:[self zagTrafficSymbol:symbol] forState:UIControlStateNormal];
+    button.tintColor = [UIColor colorWithWhite:0 alpha:0.72];
     button.exclusiveTouch = YES;
+    button.pointerInteractionEnabled = YES;
     button.accessibilityLabel = NSLocalizedString(label, nil);
     [button addTarget:self action:selector forControlEvents:UIControlEventTouchUpInside];
+    button.configurationUpdateHandler = ^(UIButton *b) {
+        circle.alpha = b.isHighlighted ? 0.7 : 1.0;
+    };
     [button.widthAnchor constraintEqualToConstant:44].active = YES;
+    [button.heightAnchor constraintEqualToConstant:44].active = YES;
     return button;
 }
 
@@ -608,7 +643,7 @@
             [pill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
             [pill.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:6],
             [pill.heightAnchor constraintEqualToConstant:44],
-            [pill.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-120]]];
+            [pill.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor constant:-16]]];
         self.zagPill = pill;
         self.zagSnapPreset = -1;
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagKeyboardWillChange:)
@@ -905,8 +940,7 @@
             UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
             UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
-            [self.zagMaximizeControl setImage:self.maximizeButton.image forState:UIControlStateNormal];
-            self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Full Screen", nil);
+            [self zagShowMaximizeState:NO];
         }];
     } else {
         updateSettingsBlock = ^(UIMutableApplicationSceneSettings *settings) {
@@ -927,8 +961,7 @@
             UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
             UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
-            [self.zagMaximizeControl setImage:self.maximizeButton.image forState:UIControlStateNormal];
-            self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Restore Window", nil);
+            [self zagShowMaximizeState:YES];
         }];
     }
 }

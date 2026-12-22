@@ -143,6 +143,8 @@ class AppInfoProvider {
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
+    /// Build 88: moves the dock's hosting view with the finger (UIKit pan).
+    internal var dockDrag: ZagDockDragController?
 
     public struct Constants {
         // MARK: - Layout & Sizing
@@ -382,11 +384,21 @@ class AppInfoProvider {
             self.hostingController = UIHostingController(rootView: dockView)
             self.hostingController?.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
             self.hostingController?.view.backgroundColor = .clear
+            if let view = self.hostingController?.view {
+                let drag = ZagDockDragController(view: view)
+                drag.settle = { [weak self] start, moved, translation in
+                    self?.settleDockAfterDrag(start: start, moved: moved, translation: translation)
+                }
+                self.dockDrag = drag
+            }
         }
     }
 
     private func updateDockFrame(animated: Bool = true) {
         guard let hostingController = hostingController else { return }
+        // Build 88: never reposition the dock under the finger; the drag
+        // settles it when it ends.
+        if dockDrag?.isDragging == true { return }
 
         let screenBounds = keyWindow!.bounds
         let currentDockWidth = self.dockWidth
@@ -585,7 +597,7 @@ class AppInfoProvider {
     }
 
     @objc public func animateFrame(to finalFrame: CGRect) {
-        guard let hostingController = self.hostingController else { return }
+        guard let hostingController = self.hostingController, dockDrag?.isDragging != true else { return }
         
         UIView.animate(
             withDuration: Constants.standardAnimationDuration,
@@ -596,6 +608,25 @@ class AppInfoProvider {
         ) {
             hostingController.view.frame = finalFrame
         }
+    }
+
+    /// Build 88: where a finished drag leaves the dock. Moving across the
+    /// middle docks it on the other side; an outward or inward swipe hides or
+    /// shows it; otherwise it returns to its edge at the height it was left.
+    func settleDockAfterDrag(start: CGRect, moved: CGRect, translation: CGSize) {
+        guard let window = keyWindow else { return }
+        let bounds = window.bounds
+        let minY = safeAreaInsets.top + Constants.dockVerticalMargin
+        let maxY = bounds.height - safeAreaInsets.bottom - moved.height - Constants.dockVerticalMargin
+        let targetY = max(minY, min(maxY, moved.origin.y))
+        if isPositionChangeGesture(for: start, translation: translation) {
+            let x = calculateTargetX(isDockHidden: false, isOnRightSide: moved.midX > bounds.width / 2, dockWidth: dockWidth, screenWidth: bounds.width)
+            animateFrame(to: CGRect(x: x, y: targetY, width: moved.width, height: moved.height))
+            return
+        }
+        if handleSwipeToHideOrShowGesture(for: start, translation: translation) { return }
+        let x = calculateTargetX(isDockHidden: isDockHidden, isOnRightSide: start.origin.x > bounds.width / 2, dockWidth: moved.width, screenWidth: bounds.width)
+        animateFrame(to: CGRect(x: x, y: targetY, width: moved.width, height: moved.height))
     }
 
     @objc public func updateFrameAfterAnimation(finalOffset: CGSize) {
@@ -891,8 +922,6 @@ public struct MultitaskDockSwiftView: View {
     @EnvironmentObject var dockManager: MultitaskDockManager
     @State private var dragOffset = CGSize.zero
     @State private var isMoving: Bool = false
-    /// Build 87: the dock's frame when the current drag began.
-    @State private var dragStartFrame: CGRect?
     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
     
     // Calculate dynamic padding based on user settings
@@ -961,62 +990,7 @@ public struct MultitaskDockSwiftView: View {
 
 
         .ignoresSafeArea()
-        .gesture(
-            // Build 87: the dock (and its collapsed edge tab) follows the finger.
-            // It used to draw a SwiftUI offset inside its hosting view and move
-            // the real view only at the end; content outside the hosting view's
-            // bounds could stop drawing, so the dock seemed to stay put or
-            // vanish, then reappear where the finger ended. Now the hosting
-            // view itself moves on every update, measured in window
-            // coordinates (which do not move with it), without animation.
-            DragGesture(minimumDistance: 5, coordinateSpace: .global)
-            .onChanged { value in
-                self.isMoving = true
-                guard let view = dockManager.hostingController?.view else { return }
-                if self.dragStartFrame == nil {
-                    if let shown = view.layer.presentation(), !(view.layer.animationKeys() ?? []).isEmpty { view.frame = shown.frame }
-                    view.layer.removeAllAnimations()
-                    self.dragStartFrame = view.frame
-                }
-                let start = self.dragStartFrame ?? view.frame
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                UIView.performWithoutAnimation {
-                    view.frame = start.offsetBy(dx: value.translation.width, dy: value.translation.height)
-                }
-                CATransaction.commit()
-            }
-            .onEnded { value in
-                // The dock is already where the finger left it; settle from there.
-                let movedFrame = dockManager.hostingController?.view.frame ?? .zero
-                let hcFrame = self.dragStartFrame ?? movedFrame
-                self.dragStartFrame = nil
-                defer {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + MultitaskDockManager.Constants.standardAnimationDuration) { self.isMoving = false }
-                }
-                guard let window = dockManager.keyWindow else { return }
-                let screenBounds = window.bounds
-                let safeAreaInsets = dockManager.safeAreaInsets
-                let dockVerticalMargin = MultitaskDockManager.Constants.dockVerticalMargin
-                let minY = safeAreaInsets.top + dockVerticalMargin
-                let maxY = screenBounds.height - safeAreaInsets.bottom - movedFrame.height - dockVerticalMargin
-                let targetY = max(minY, min(maxY, movedFrame.origin.y))
-
-                if dockManager.isPositionChangeGesture(for: hcFrame, translation: value.translation) {
-                    let targetX = dockManager.calculateTargetX(isDockHidden: false, isOnRightSide: movedFrame.midX > screenBounds.width / 2,
-                                                               dockWidth: dockManager.dockWidth, screenWidth: screenBounds.width)
-                    dockManager.animateFrame(to: CGRect(x: targetX, y: targetY, width: movedFrame.width, height: movedFrame.height))
-                    return
-                }
-                // Swiping outwards hides the dock; inwards from hidden shows it.
-                if dockManager.handleSwipeToHideOrShowGesture(for: hcFrame, translation: value.translation) { return }
-
-                let isOnRightSide = hcFrame.origin.x > screenBounds.width / 2
-                let targetX = dockManager.calculateTargetX(isDockHidden: dockManager.isDockHidden, isOnRightSide: isOnRightSide,
-                                                           dockWidth: movedFrame.width, screenWidth: screenBounds.width)
-                dockManager.animateFrame(to: CGRect(x: targetX, y: targetY, width: movedFrame.width, height: movedFrame.height))
-            }
-        )
+        // Build 88: dragging is a UIKit pan on the hosting view (ZagDockDragController).
         .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isCollapsed)
         .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isDockHidden)
         .animation(.spring(response: MultitaskDockManager.Constants.longAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.dockWidth)
@@ -1286,3 +1260,72 @@ struct ZagDockMaterial: ViewModifier {
         }
     }
 }
+
+// MARK: - ZagDockDragController (self-contained: UIKit only; tested natively by
+// scripts/build88/run-dock-drag-test.sh)
+/// Build 88: the floating dock and its collapsed edge tab follow the finger.
+/// Build 86 drew a SwiftUI offset and moved the real view only at the end;
+/// Build 87's SwiftUI drag sat behind the dock's buttons, which own the
+/// touch first, so on device the dock still moved only when the finger
+/// lifted. This UIKit pan sits on the hosting view itself, is recognised
+/// alongside SwiftUI's own gestures and cancels the button touch once a drag
+/// starts. Every update moves the hosting view, so its drawing, its
+/// presentation layer and its touch region move together, without animation.
+/// Nothing else repositions the dock while a drag is active (isDragging).
+@objc public final class ZagDockDragController: NSObject, UIGestureRecognizerDelegate {
+    public private(set) var isDragging = false
+    private var startFrame = CGRect.zero
+    private weak var view: UIView?
+    let pan = UIPanGestureRecognizer()
+    /// Called once when the finger lifts: (start frame, frame where it was left, total translation).
+    var settle: ((CGRect, CGRect, CGSize) -> Void)?
+
+    init(view: UIView) {
+        self.view = view
+        super.init()
+        pan.addTarget(self, action: #selector(handle(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.cancelsTouchesInView = true
+        pan.delegate = self
+        view.addGestureRecognizer(pan)
+    }
+
+    @objc func handle(_ gesture: UIPanGestureRecognizer) {
+        guard let view, let host = view.superview else { return }
+        switch gesture.state {
+        case .began:
+            if let shown = view.layer.presentation(), !(view.layer.animationKeys() ?? []).isEmpty {
+                view.frame = shown.frame
+            }
+            view.layer.removeAllAnimations()
+            startFrame = view.frame
+            isDragging = true
+            follow(gesture.translation(in: host))
+        case .changed:
+            if !isDragging { startFrame = view.frame; isDragging = true }
+            follow(gesture.translation(in: host))
+        case .ended, .cancelled, .failed:
+            guard isDragging else { return }
+            let t = gesture.translation(in: host)
+            if gesture.state == .ended { follow(t) }
+            isDragging = false
+            settle?(startFrame, view.frame, CGSize(width: t.x, height: t.y))
+        default:
+            break
+        }
+    }
+
+    private func follow(_ t: CGPoint) {
+        guard let view else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        UIView.performWithoutAnimation {
+            view.frame = startFrame.offsetBy(dx: t.x, dy: t.y)
+        }
+        CATransaction.commit()
+    }
+
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                                  shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+// END ZagDockDragController

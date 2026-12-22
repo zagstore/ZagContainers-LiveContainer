@@ -35,6 +35,8 @@ struct ZagContainersView: View {
 	@State private var dashboardGuest: String?
 	@State private var showMemory = false
 	@AppStorage("ZagStore.containersFullScreen") private var containersFullScreen = false
+	/// Build 88: the Add to Home Screen sheet.
+	@State private var homeScreenTarget: ZagHomeScreenTarget?
 	@State private var recovered = false
 	@State private var showGuide = false
 	@State private var showAbout = false
@@ -163,6 +165,9 @@ struct ZagContainersView: View {
                     ZagGuestPreferences.displayName(candidate.model)))
             }
         }
+        .sheet(item: $homeScreenTarget) { target in
+            if #available(iOS 16.0, *) { ZagHomeScreenSetupView(model: target.model, profile: target.profile) }
+        }
         .alert(pending?.title ?? "", isPresented: Binding(get: { pending != nil }, set: { if !$0 { discardPending() } })) {
             Button(pending?.action ?? "Install", role: pending?.warn == true ? .destructive : nil) {
                 if let p = pending {
@@ -257,7 +262,7 @@ struct ZagContainersView: View {
 				Section {
 					if ZagHostLibrary.guests.isEmpty && canRunGuests {
 						VStack(spacing: 12) {
-							Image("zag.containers").font(.largeTitle)
+							ZagSymbol.image("zag.containers", textStyle: .largeTitle)
 								.foregroundStyle(LinearGradient.zagManage)
 							Text("Add your first app").font(.title3.bold())
                             if pushed, let onImportIPA {
@@ -301,6 +306,9 @@ struct ZagContainersView: View {
                                 Button(ZagRuntimeTextBridge.text("Open")) {
                                     Task { await openGuest(model, profile: activeProfile(model) ?? model.uiDefaultDataFolder, link: nil) }
                                 }.disabled(!canRunGuests || busy != nil || switchRequest != nil)
+                                Button(ZagRuntimeTextBridge.text("Add to Home Screen")) {
+                                    homeScreenTarget = ZagHomeScreenTarget(model: model, profile: nil)
+                                }.disabled(!canRunGuests)
                             }
 							ZagGuestOpenPill(title: activeProfile(model) != nil ? "Resume" : "Open") {
 								Task { await openGuest(model, profile: activeProfile(model) ?? model.uiDefaultDataFolder, link: nil) }
@@ -479,6 +487,7 @@ struct ZagContainersView: View {
         }
         actions.manage = { id in focusedGuest = id }
         actions.toggleFavorite = { id in if let model = model(id) { toggleFavorite(model) } }
+        actions.addToHomeScreen = { id in if let model = model(id) { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: nil) } }
         actions.bringToFront = { ZagWorkspaceRuntime.bringToFront($0) }
         actions.closeAll = { confirmCloseAll = true }
         actions.showOverview = { showOverview = true }
@@ -752,7 +761,7 @@ struct ZagContainersView: View {
         if ZagHostLibrary.guests.isEmpty && canRunGuests && groups.ready.isEmpty {
             Section {
                 VStack(spacing: 12) {
-                    Image("zag.containers").font(.largeTitle).foregroundStyle(.secondary)
+                    ZagSymbol.image("zag.containers", textStyle: .largeTitle).foregroundStyle(.secondary)
                     Text(ZagRuntimeTextBridge.text("No Apps")).font(.title3.bold())
                     Text(ZagRuntimeTextBridge.text("Import an IPA or choose an imported app."))
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -829,6 +838,9 @@ struct ZagContainersView: View {
                         }
                     } label: { Label(ZagRuntimeTextBridge.text("Close App"), systemImage: "xmark.circle") }
                 }
+                Button { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: nil) } label: {
+                    Label(ZagRuntimeTextBridge.text("Add to Home Screen"), systemImage: "plus.app")
+                }.disabled(!enabled)
                 Button { focusedGuest = model.appInfo.relativeBundlePath } label: {
                     Label(ZagRuntimeTextBridge.text("Manage"), systemImage: "gearshape")
                 }
@@ -935,15 +947,23 @@ struct ZagContainersView: View {
 		}
 	}
 
-	/// Preserve upstream launch shortcuts for installed guests and their own profiles.
+	/// Upstream launch links, Home Screen shortcuts and the Open Container
+	/// Shortcuts action (Build 88): strictly validated, then the ordinary
+	/// open path below. A removed app or profile is reported, never guessed.
 	private func launchShortcut(_ url: URL) async {
-		let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-		func field(_ name: String) -> String? { items.first { $0.name == name }?.value }
-		guard let name = field("bundle-name"),
-			  let model = ZagHostLibrary.guests.first(where: { $0.appInfo.relativeBundlePath == name }) else { return }
-		let profile = field("container-folder-name")
-		let link = field("open-url").flatMap { Data(base64Encoded: $0) }.flatMap { String(data: $0, encoding: .utf8) }
-		await openGuest(model, profile: profile, link: link)
+		guard let request = ZagHomeScreenLink.parse(url) else {
+			message = ("Couldn’t Open", ZagRuntimeTextBridge.text("This shortcut’s link isn’t valid. Create it again from the app’s menu in Containers."))
+			return
+		}
+		switch ZagHomeScreenLink.resolve(request) {
+		case .appMissing:
+			message = ("Couldn’t Open", ZagRuntimeTextBridge.text("The app for this shortcut is no longer installed in Containers. Install it again, or delete the shortcut."))
+		case .profileMissing(let model):
+			message = ("Couldn’t Open", ZagRuntimeTextBridge.text("The profile this shortcut opens was removed from {0}. Create a new shortcut from the app’s profiles.", ZagGuestPreferences.displayName(model)))
+		case .ready(let model, let profile):
+			ZagHomeScreenLink.prepareWindow(request.window, profile: profile ?? model.uiDefaultDataFolder)
+			await openGuest(model, profile: profile, link: request.link)
+		}
 	}
 
 	private func openGuest(_ model: LCAppModel, profile: String?, link: String?) async {
@@ -1228,6 +1248,8 @@ struct ZagGuestDetailView: View {
 	@Environment(\.dismiss) private var dismiss
 	@State private var message: (title: String, text: String)?
 	@State private var renaming: LCContainer?
+    /// Build 88: the Add to Home Screen sheet.
+    @State private var homeScreenTarget: ZagHomeScreenTarget?
     @State private var namingProfile = false
     @State private var profileName = ""
 	@State private var newName = ""
@@ -1289,6 +1311,7 @@ struct ZagGuestDetailView: View {
                         profileOpenControl(container)
 						Menu {
 							profileActions(container)
+                            ZagButton("Add to Home Screen", "plus.app") { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: container.folderName) }
                             profileWindowMenu(container)
 						} label: {
 							Image(systemName: "ellipsis.circle").font(.title3).frame(minWidth: 44, minHeight: 44)
@@ -1299,6 +1322,7 @@ struct ZagGuestDetailView: View {
 					.contentShape(Rectangle())
 					 .contextMenu {
                         profileActions(container)
+                        ZagButton("Add to Home Screen", "plus.app") { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: container.folderName) }
                         profileWindowMenu(container)
                     }
 					.swipeActions { profileActions(container) }
@@ -1326,6 +1350,9 @@ struct ZagGuestDetailView: View {
 		}
 		}
 		.tint(presentation == nil ? Color.blue : Color.primary)
+		.sheet(item: $homeScreenTarget) { target in
+			if #available(iOS 16.0, *) { ZagHomeScreenSetupView(model: target.model, profile: target.profile) }
+		}
 		.navigationTitle(presentation != nil ? (showsProfiles ? ZagRuntimeTextBridge.text("Profiles") : "") : ZagGuestPreferences.displayName(model))
 		.navigationBarTitleDisplayMode(.inline)
 		.overlay {
@@ -1483,6 +1510,7 @@ struct ZagGuestDetailView: View {
         var actions = ZagGuestActions()
         actions.open = { launch($0) }
         actions.toggleFavorite = { toggleFavorite() }
+        actions.addToHomeScreen = { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: $0) }
         actions.update = { catalogSource?.install() }
         actions.resign = { catalogSource?.install() }
         actions.setAutoBackup = { autoBackup = $0; ZagGuestPreferences.setBacksUpBeforeUpdate($0, for: bundleFolder) }
@@ -1576,6 +1604,10 @@ struct ZagGuestDetailView: View {
 					Button(ZagRuntimeTextBridge.text("Re-sign Now"), action: source.install).disabled(!canRunGuests)
 				}
 			}
+			Button { homeScreenTarget = ZagHomeScreenTarget(model: model, profile: nil) } label: {
+				Label(ZagRuntimeTextBridge.text("Add to Home Screen"), systemImage: "plus.app")
+			}
+			.disabled(!canRunGuests)
 			Button {
 				customName = ZagGuestPreferences.customName(bundleFolder) ?? ""
 				editingName = true

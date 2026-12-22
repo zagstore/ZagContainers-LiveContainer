@@ -20,72 +20,120 @@ struct ZagWindowTarget: Identifiable {
 	let icon: AnyView
 }
 
-// MARK: Title chip (05a)
+// MARK: Window tools (Build 88)
 
-/// The app and profile at the left of a floating window's bar. Its menu
-/// switches to another running session.
+/// The right-hand group of a window's bar (and of the full-screen pill): the
+/// guest's own icon, which switches to another running session or opens the
+/// running overview, and Zag Store's signature-Z sliders, which open the
+/// layout and scale panel directly. No name, no chevrons; the host gives the
+/// group its single glass capsule.
 @available(iOS 16.0, *)
-struct ZagWindowTitleChip: View {
+struct ZagWindowTools: View {
 	let name: String
 	let profile: String?
 	let icon: AnyView
 	let targets: [ZagWindowTarget]
 	var switchTo: (String) -> Void = { _ in }
+	var overview: () -> Void = {}
 	var options: () -> Void = {}
 
 	var body: some View {
-		Menu {
-			if !targets.isEmpty {
-				Section(ZagRuntimeTextBridge.text("Switch to")) {
-					ForEach(targets) { target in
-						Button { switchTo(target.id) } label: { Text(target.name + " · " + target.detail) }
+		HStack(spacing: 0) {
+			Menu {
+				if targets.isEmpty {
+					Text(ZagRuntimeTextBridge.text("No other apps are running"))
+				} else {
+					Section(ZagRuntimeTextBridge.text("Switch to")) {
+						ForEach(targets) { target in
+							Button { switchTo(target.id) } label: { Text(target.name + " · " + target.detail) }
+						}
 					}
 				}
+				Button { overview() } label: { Label(ZagRuntimeTextBridge.text("Running Apps"), systemImage: "square.grid.2x2") }
+			} label: {
+				icon.frame(width: 28, height: 28)
+					.clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+					.frame(width: 44, height: 44)
+					.contentShape(Rectangle())
 			}
-			Button { options() } label: { Label(ZagRuntimeTextBridge.text("Window Options"), systemImage: "macwindow") }
-		} label: {
-			HStack(spacing: 8) {
-				icon.frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-				VStack(alignment: .leading, spacing: 0) {
-					Text(name).font(.zagRounded(.subheadline)).foregroundStyle(.primary).lineLimit(1)
-					if let profile { Text(profile).font(.caption2.weight(.medium)).foregroundStyle(.secondary).lineLimit(1) }
-				}
-				Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+			.accessibilityLabel(Text(profile.map { ZagRuntimeTextBridge.text("{0}, {1} profile. Switch app", name, $0) }
+									 ?? ZagRuntimeTextBridge.text("{0}. Switch app", name)))
+			Button(action: options) {
+				ZagSymbol.image("zag.sliders", pointSize: 17, weight: .semibold)
+					.foregroundStyle(.primary)
+					.frame(width: 44, height: 44)
+					.contentShape(Rectangle())
 			}
-			.padding(.leading, 4).padding(.trailing, 10)
-			.frame(height: 40)
-			.contentShape(Rectangle())
+			.buttonStyle(.plain)
+			.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Window Options")))
 		}
 		.tint(Color.primary)
-		.accessibilityLabel(Text(profile.map { ZagRuntimeTextBridge.text("{0}, {1} profile. Switch app", name, $0) }
-								 ?? ZagRuntimeTextBridge.text("{0}. Switch app", name)))
+		.padding(.horizontal, 2)
 	}
 }
 
-// MARK: Collapsed pill (05b)
+// MARK: Traffic lights (Build 88)
 
-/// A maximized window's controls, collapsed to one pill that never hides.
+/// Close, Minimise and Maximise/Restore as standalone circles (no panel
+/// behind them): the same design as the window bar's UIKit buttons, used by
+/// the full-screen pill. 26 pt of colour in a 44 pt touch target; the symbol
+/// is always shown, in dark ink, so colour is never the only cue.
+@available(iOS 16.0, *)
+struct ZagTrafficLights: View {
+	var maximized = false
+	var close: () -> Void = {}
+	var minimize: () -> Void = {}
+	var maximize: () -> Void = {}
+	var body: some View {
+		HStack(spacing: 0) {
+			light(Color(uiColor: .systemRed), "xmark", ZagRuntimeTextBridge.text("Close"), close)
+			light(Color(uiColor: .systemYellow), "minus", ZagRuntimeTextBridge.text("Minimize"), minimize)
+			light(Color(uiColor: .systemGreen), maximized ? "square.on.square" : "plus",
+				  ZagRuntimeTextBridge.text(maximized ? "Restore Window" : "Full Screen"), maximize)
+		}
+	}
+	private func light(_ color: Color, _ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+		Button(action: action) {
+			Circle().fill(color)
+				.overlay(Circle().strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5))
+				.overlay(Image(systemName: symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(Color.black.opacity(0.72)))
+				.frame(width: 26, height: 26)
+				.shadow(color: .black.opacity(0.2), radius: 3, y: 1)
+				.frame(width: 44, height: 44)
+				.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.accessibilityLabel(Text(label))
+	}
+}
+
+// MARK: Collapsed pill (05b, Build 88)
+
+/// A maximized window's controls, which never hide: the traffic lights
+/// (standalone) beside the tools group in its glass capsule.
 @available(iOS 16.0, *)
 struct ZagWindowPill: View {
 	let name: String
 	let icon: AnyView
-	var expanded = false
+	var profile: String? = nil
+	var targets: [ZagWindowTarget] = []
+	var switchTo: (String) -> Void = { _ in }
+	var overview: () -> Void = {}
 	var action: () -> Void = {}
+	var close: () -> Void = {}
+	var minimize: () -> Void = {}
+	var restore: () -> Void = {}
 	var body: some View {
-		Button(action: action) {
-			HStack(spacing: 8) {
-				icon.frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-				Text(name).font(.zagRounded(.subheadline)).foregroundStyle(.primary).lineLimit(1)
-				Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .bold)).foregroundStyle(.primary)
-			}
-			.padding(.leading, 8).padding(.trailing, 14)
-			.frame(height: 44)
-			.zagGlass(Capsule())
-			.shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+		HStack(spacing: 12) {
+			ZagTrafficLights(maximized: true, close: close, minimize: minimize, maximize: restore)
+			ZagWindowTools(name: name, profile: profile, icon: icon, targets: targets,
+						   switchTo: switchTo, overview: overview, options: action)
+				.frame(height: 44)
+				.zagGlass(Capsule())
+				.shadow(color: .black.opacity(0.18), radius: 10, y: 4)
 		}
-		.buttonStyle(.plain)
+		.accessibilityElement(children: .contain)
 		.accessibilityLabel(Text(ZagRuntimeTextBridge.text("{0} window controls", name)))
-		.accessibilityAddTraits(expanded ? .isSelected : [])
 	}
 }
 
@@ -97,12 +145,8 @@ struct ZagWindowOptions: View {
 	let layout: Int?
 	let wide: Bool
 	let scale: Double
-	let targets: [ZagWindowTarget]
 	var applyLayout: (Int) -> Void = { _ in }
 	var setScale: (Double) -> Void = { _ in }
-	var switchTo: (String) -> Void = { _ in }
-	var minimize: () -> Void = {}
-	var close: () -> Void = {}
 	@Environment(\.zagTheme) private var theme
 
 	static let scales: [Double] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
@@ -133,29 +177,6 @@ struct ZagWindowOptions: View {
 				.background(Color.primary.opacity(0.08), in: Capsule())
 				.accessibilityElement(children: .contain)
 				.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Content Scale")))
-			}
-			if !targets.isEmpty {
-				Divider()
-				ZagEyebrow(text: ZagRuntimeTextBridge.text("Switch to"))
-				ForEach(targets) { target in
-					Button { switchTo(target.id) } label: {
-						HStack(spacing: 10) {
-							target.icon.frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-							Text(target.name).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-							Text("· " + target.detail).font(.subheadline).foregroundStyle(.secondary)
-							Spacer()
-						}
-						.frame(minHeight: 44)
-						.contentShape(Rectangle())
-					}
-					.buttonStyle(.plain)
-				}
-			}
-			HStack(spacing: 8) {
-				Button(ZagRuntimeTextBridge.text("Minimize"), action: minimize)
-					.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, fill: true))
-				Button(ZagRuntimeTextBridge.text("Close"), role: .destructive, action: close)
-					.buttonStyle(ZagWorkspaceButtonStyle(kind: .danger, fill: true))
 			}
 		}
 		.padding(18)

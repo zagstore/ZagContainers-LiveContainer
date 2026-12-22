@@ -500,3 +500,21 @@ struct ZagSheetCloseButton: View {
 		}
 	}
 }
+
+/// Build 88: Zag Store's custom template symbols (zag.containers, zag.sliders),
+/// loaded through UIKit. SwiftUI's Image("name") draws nothing for these
+/// symbol assets in List rows and elsewhere (reproduced in the iOS 26.5
+/// simulator); UIImage(named:) is the path the context menus already use.
+enum ZagSymbol {
+	static func image(_ name: String, textStyle: UIFont.TextStyle = .body, weight: UIImage.SymbolWeight = .regular) -> Image {
+		let config = UIImage.SymbolConfiguration(textStyle: textStyle).applying(UIImage.SymbolConfiguration(weight: weight))
+		guard let image = UIImage(named: name, in: .main, with: config) else { return Image(systemName: "questionmark.square.dashed") }
+		return Image(uiImage: image.withRenderingMode(.alwaysTemplate))
+	}
+	static func image(_ name: String, pointSize: CGFloat, weight: UIImage.SymbolWeight = .regular) -> Image {
+		guard let image = UIImage(named: name, in: .main, with: UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)) else {
+			return Image(systemName: "questionmark.square.dashed")
+		}
+		return Image(uiImage: image.withRenderingMode(.alwaysTemplate))
+	}
+}

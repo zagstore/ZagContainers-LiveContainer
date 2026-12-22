@@ -73,7 +73,7 @@ struct ZagContainersInfo: View {
 		VStack(alignment: .leading, spacing: 0) {
 			ZagSectionTitle(title: ZagRuntimeTextBridge.text("How Containers Work"))
 			VStack(spacing: 0) {
-				topic(Image("zag.containers"),
+				topic(ZagSymbol.image("zag.containers", pointSize: 18, weight: .semibold),
 					  ZagRuntimeTextBridge.text("A separate runtime"),
 					  ZagRuntimeTextBridge.text("Apps run in Zag Store’s Containers runtime, a separate process. They never run inside Zag Store itself, and Zag Store remains a single installed app."))
 				Divider().padding(.leading, 60)

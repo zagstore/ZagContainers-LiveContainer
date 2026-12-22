@@ -90,6 +90,8 @@ struct ZagWorkspaceActions {
 	var open: (String) -> Void = { _ in }
 	var manage: (String) -> Void = { _ in }
 	var toggleFavorite: (String) -> Void = { _ in }
+	/// Build 88: Add to Home Screen.
+	var addToHomeScreen: (String) -> Void = { _ in }
 	var openProfile: ((String) -> Void)? = nil
 	var bringToFront: (String) -> Void = { _ in }
 	var closeAll: () -> Void = {}
@@ -467,6 +469,8 @@ struct ZagWorkspaceView: View {
 			Button { actions.toggleFavorite(app.id) } label: {
 				Label(ZagRuntimeTextBridge.text(app.favorite ? "Remove from Favorites" : "Add to Favorites"), systemImage: app.favorite ? "star.slash" : "star")
 			}
+			Button { actions.addToHomeScreen(app.id) } label: { Label(ZagRuntimeTextBridge.text("Add to Home Screen"), systemImage: "plus.app") }
+				.disabled(!snapshot.enabled || !snapshot.canRun)
 			Button { actions.manage(app.id) } label: { Label(ZagRuntimeTextBridge.text("Manage"), systemImage: "gearshape") }
 		}
 	}
@@ -480,7 +484,7 @@ struct ZagWorkspaceView: View {
 
 	private var emptyLibrary: some View {
 		VStack(spacing: 12) {
-			Image("zag.containers").font(.largeTitle).foregroundStyle(LinearGradient.zagManage)
+			ZagSymbol.image("zag.containers", textStyle: .largeTitle).foregroundStyle(LinearGradient.zagManage)
 			Text(ZagRuntimeTextBridge.text("No Apps")).font(.zagRounded(.title3))
 			Text(ZagRuntimeTextBridge.text("Import an IPA or choose an imported app."))
 				.font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)

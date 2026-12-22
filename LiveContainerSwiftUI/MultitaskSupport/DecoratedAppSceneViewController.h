@@ -23,6 +23,9 @@ API_AVAILABLE(ios(16.0))
 - (void)zagApplyWindowPreset:(NSInteger)preset;
 - (void)zagSetScale:(CGFloat)scale;
 - (void)zagShowOptions;
+// Build 88: the traffic lights' actions, shared by the full-screen pill.
+- (void)maximizeWindow;
+- (void)zagCloseWindow;
 @property(nonatomic, copy) void (^pidAvailableHandler)(NSNumber *pid, NSError *error);
 @end
 
