@@ -232,8 +232,9 @@ public enum ZagMemoryStartLog {
     @MainActor static func recordLaunch(profile: String?) {
         guard #available(iOS 16.0, *), let profile else { return }
         func attempt(_ remaining: Int) {
-            guard let vc = AppSceneViewController.zagActiveControllers().first(where: { $0.dataUUID == profile }), vc.pid > 0 else { return }
-            let bytes = LCLaunchDiagnostics.initialAvailableMemory(forPID: vc.pid)
+            // The session may still be starting (no pid yet): try again shortly.
+            guard let vc = AppSceneViewController.zagActiveControllers().first(where: { $0.dataUUID == profile }) else { return }
+            let bytes = vc.pid > 0 ? LCLaunchDiagnostics.initialAvailableMemory(forPID: vc.pid) : 0
             if bytes > 0 { record(bytes, increasedLimit: runtimeHasIncreasedLimit); return }
             guard remaining > 0 else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated { attempt(remaining - 1) } }

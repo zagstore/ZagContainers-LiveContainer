@@ -402,7 +402,6 @@
         moveGesture.cancelsTouchesInView = NO;
     }
     [self.navigationBar addGestureRecognizer:moveGesture];
-    if (LCSharedUtils.isIntegratedZagStore) [self zagInstallBuild85Chrome];
 
     // Resize handle (idea stolen from Notes debugging window)
     UIPanGestureRecognizer *resizeGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(resizeWindow:)];
@@ -426,6 +425,11 @@
         [_appSceneVC.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_appSceneVC.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor]
     ]];
+    // Build 86: the Zag chrome is installed only after the app view is in this
+    // window. Build 85 installed it earlier, and its constraint update then
+    // joined views with no common ancestor (an Auto Layout exception: the
+    // crash on Open).
+    if (LCSharedUtils.isIntegratedZagStore) [self zagInstallBuild85Chrome];
     
     
     NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
@@ -544,7 +548,8 @@
     if (!LCSharedUtils.isIntegratedZagStore) return;
     self.zagPill.hidden = !self.isMaximized;
     if (self.zagPill) [self.view bringSubviewToFront:self.zagPill];
-    [self updateVerticalConstraints];
+    // Constraints join the app view and this window: only once both exist.
+    if (self.appSceneVC.view.superview == self.view && self.navigationBar.superview) [self updateVerticalConstraints];
 }
 
 - (void)zagShowOptions {
@@ -715,7 +720,9 @@
         self.view.alpha = 0;
         self.view.transform = CGAffineTransformMakeScale(0.1, 0.1);
     } completion:^(BOOL finished) {
-        if (!finished) return;
+        // Build 86: an interrupted animation used to leave the window invisible
+        // but not hidden. Only a restore (alpha back to 1) cancels the minimize.
+        if (!finished && self.view.alpha > 0.01) return;
         self.view.hidden = YES;
         self.view.transform = CGAffineTransformIdentity;
         [self.view.superview sendSubviewToBack:self.view];
@@ -1101,6 +1108,9 @@
 }
 
 - (void)updateVerticalConstraints {
+    // The constraints below join the app view, the bar and this window; they
+    // can only be activated once all three share this view hierarchy.
+    if (self.appSceneVC.view.superview != self.view || self.navigationBar.superview == nil) return;
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = !LCSharedUtils.isIntegratedZagStore && [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];

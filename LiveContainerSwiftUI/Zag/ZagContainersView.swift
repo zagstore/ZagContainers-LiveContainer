@@ -381,10 +381,23 @@ struct ZagContainersView: View {
         .refreshable { await refresh() }
         .background(ZagThemeReader { ZagWorkspaceGround() })
         .navigationTitle(ZagRuntimeTextBridge.text("Containers"))
+        // Build 86: tiles, cards and Manage push the app page. Build 85 set
+        // focusedGuest, but only the old list rows carried the destination.
+        .navigationDestination(isPresented: Binding(
+            get: { focusedGuest.flatMap(guestModel) != nil },
+            set: { if !$0 { focusedGuest = nil } })) {
+            if let model = focusedGuest.flatMap(guestModel) {
+                ZagGuestDetailView(presentation: presentation, model: model)
+            }
+        }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
             // Session states (starting, minimized) change without a dock event.
             if !activeDockProfiles.isEmpty { sessionTick &+= 1 }
         }
+    }
+
+    private func guestModel(_ id: String) -> LCAppModel? {
+        ZagHostLibrary.guests.first { $0.appInfo.relativeBundlePath == id }
     }
 
     @available(iOS 16.0, *)

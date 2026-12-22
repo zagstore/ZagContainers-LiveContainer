@@ -253,7 +253,7 @@ struct ZagDockRailHost: View {
 			let session = sessions[app.appUUID]
 			let model = ZagHostLibrary.guests.first { $0.appInfo.relativeBundlePath == session?.appID }
 			return ZagDockItem(id: app.appUUID, name: session?.appName ?? app.appName, profile: session?.profileName,
-							   profileKey: app.appUUID, state: session?.state ?? ((app.view?.isHidden ?? false) ? .minimized : .running),
+							   profileKey: app.appUUID, state: session?.state ?? ((app.view.map { $0.isHidden || $0.alpha < 0.1 } ?? false) ? .minimized : .running),
 							   icon: model.map { AnyView(ZagGuestIcon(model: $0, side: 46)) } ?? AnyView(DockAppIconFallback(app: app)))
 		}
 		let onRight = (dock.hostingController?.view.frame.midX ?? 1) > (dock.keyWindow?.bounds.width ?? 0) / 2

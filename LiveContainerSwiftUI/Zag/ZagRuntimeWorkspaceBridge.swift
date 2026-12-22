@@ -71,12 +71,16 @@ enum ZagWorkspaceRuntime {
 
 	nonisolated static func averageColor(_ image: UIImage) -> UIColor? {
 		guard let cg = image.cgImage else { return nil }
-		var pixel = [UInt8](repeating: 0, count: 4)
-		guard let context = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+		// The context owns its pixel buffer (a pointer to a Swift array is
+		// only valid during the initialiser call, not for the later draw).
+		guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
 									  space: CGColorSpaceCreateDeviceRGB(),
 									  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
 		context.interpolationQuality = .medium
 		context.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+		guard let data = context.data else { return nil }
+		let raw = data.assumingMemoryBound(to: UInt8.self)
+		let pixel = [raw[0], raw[1], raw[2], raw[3]]
 		let alpha = CGFloat(pixel[3]) / 255
 		guard alpha > 0.05 else { return nil }
 		return UIColor(red: CGFloat(pixel[0]) / 255 / alpha, green: CGFloat(pixel[1]) / 255 / alpha,
