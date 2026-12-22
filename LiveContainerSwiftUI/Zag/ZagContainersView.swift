@@ -228,7 +228,7 @@ struct ZagContainersView: View {
         List {
                 if !canRunGuests {
                     Section {
-                        Label(ZagRuntimeTextBridge.text(ZagRuntimeSharedStorage.supportsDevelopmentContainers() ? (presentation == nil ? "Zag Containers is turned off in Settings." : "Containers are turned off in Settings.") : (presentation == nil ? "Zag Containers is unavailable with this signing configuration. Ordinary app signing remains available." : "Containers are unavailable with this signing configuration. Ordinary app signing remains available.")), systemImage: "info.circle")
+                        Label(ZagRuntimeTextBridge.text(ZagRuntimeSharedStorage.supportsDevelopmentContainers() ? (presentation == nil ? "Zag Containers is turned off in Settings." : "Containers are turned off in Settings.") : ZagRuntimeSharedStorage.unavailableReasonKey(page: presentation != nil)), systemImage: "info.circle")
                         Text(ZagRuntimeTextBridge.text("Existing apps, profiles and backups are preserved."))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
@@ -460,7 +460,7 @@ struct ZagContainersView: View {
         snapshot.canRun = canRunGuests
         snapshot.unavailableReason = canRunGuests ? nil : ZagRuntimeTextBridge.text(ZagRuntimeSharedStorage.supportsDevelopmentContainers()
             ? "Containers are turned off in Settings."
-            : "Containers are unavailable with this signing configuration. Ordinary app signing remains available.")
+            : ZagRuntimeSharedStorage.unavailableReasonKey())
         snapshot.lowMemory = pressure.refusesAdditionalSession
         snapshot.enabled = busy == nil && switchRequest == nil
         snapshot.searching = !effectiveSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

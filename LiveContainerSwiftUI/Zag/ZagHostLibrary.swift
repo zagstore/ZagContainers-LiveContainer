@@ -891,6 +891,25 @@ private enum ZagInstalledContainerCapability {
 /// App Group that LiveProcess actually uses.
 @MainActor
 public enum ZagRuntimeSharedStorage {
+    /// This Zag Store carries the Containers runtime extension (the Containers
+    /// configurations do; Standard and Zag VPN don't).
+    public nonisolated static func includesRuntime() -> Bool {
+        guard let plugins = Bundle.main.builtInPlugInsURL else { return false }
+        return Bundle(url: plugins.appendingPathComponent("LiveProcess.appex")) != nil
+    }
+    /// Why guests can't run when Containers isn't turned off by the user.
+    public nonisolated static func unavailableReasonKey(page: Bool = true) -> String {
+        if !includesRuntime() { return "This installation doesn't include Containers. Ordinary app signing remains available." }
+        return page ? "Containers are unavailable with this signing configuration. Ordinary app signing remains available."
+            : "Zag Containers is unavailable with this signing configuration. Ordinary app signing remains available."
+    }
+    /// The runtime App Group this installation is entitled to and actually
+    /// has, or nil when Containers can't use one (read-only; never a guess).
+    public nonisolated static func entitledRuntimeGroup() -> String? {
+        guard LCSharedUtils.isIntegratedZagStore() else { return nil }
+        let group = LCSharedUtils.appGroupID()
+        return group == "Unknown" ? nil : group
+    }
     public nonisolated static func supportsDevelopmentContainers() -> Bool {
         LCSharedUtils.isIntegratedZagStore() && LCSharedUtils.zagDevelopmentSigningEnabled()
             && LCSharedUtils.zagRuntimeGuestBundleRoot() != nil
