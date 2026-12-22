@@ -73,7 +73,7 @@ struct ZagContainersInfo: View {
 		VStack(alignment: .leading, spacing: 0) {
 			ZagSectionTitle(title: ZagRuntimeTextBridge.text("How Containers Work"))
 			VStack(spacing: 0) {
-				topic(UIImage(named: "zag.containers") != nil ? Image("zag.containers") : Image(systemName: "square.stack.3d.up"),
+				topic(Image("zag.containers"),
 					  ZagRuntimeTextBridge.text("A separate runtime"),
 					  ZagRuntimeTextBridge.text("Apps run in Zag Store’s Containers runtime, a separate process. They never run inside Zag Store itself, and Zag Store remains a single installed app."))
 				Divider().padding(.leading, 60)
@@ -84,7 +84,7 @@ struct ZagContainersInfo: View {
 					  ZagRuntimeTextBridge.text("Apps must be signed for this Zag Store. Install them from Zag Store’s Apps page. After Zag Store’s certificate changes, re-sign them from Your Workspace. Containers need a signing configuration that supports them; without one, ordinary app signing still works."))
 				Divider().padding(.leading, 60)
 				topic(Image(systemName: "rectangle.on.rectangle"), ZagRuntimeTextBridge.text("Multitasking"),
-					  ZagRuntimeTextBridge.text("One app runs at a time. With Experimental Multitasking, two different apps with different profiles can run together. iOS can close apps in the background or when memory is low; background running and extra memory are not guaranteed."))
+					  ZagRuntimeTextBridge.text("One app runs at a time. When Allow Multitasking is on (still experimental), two different apps with different profiles can run together. iOS can close apps in the background or when memory is low; background running and extra memory are not guaranteed."))
 				Divider().padding(.leading, 60)
 				topic(Image(systemName: "lock.shield"), ZagRuntimeTextBridge.text("Security limits"),
 					  ZagRuntimeTextBridge.text("Apps never receive Zag Store’s signing credentials, Apple ID, pairing data, private keys or certificates. Profiles separate app data, but guests share runtime storage. They are not separate iOS security sandboxes. Install only apps you trust with each other’s files."),

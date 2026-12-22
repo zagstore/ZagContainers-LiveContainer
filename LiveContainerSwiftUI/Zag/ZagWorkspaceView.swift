@@ -480,7 +480,7 @@ struct ZagWorkspaceView: View {
 
 	private var emptyLibrary: some View {
 		VStack(spacing: 12) {
-			Image(systemName: "square.stack.3d.up.fill").font(.largeTitle).foregroundStyle(LinearGradient.zagManage)
+			Image("zag.containers").font(.largeTitle).foregroundStyle(LinearGradient.zagManage)
 			Text(ZagRuntimeTextBridge.text("No Apps")).font(.zagRounded(.title3))
 			Text(ZagRuntimeTextBridge.text("Import an IPA or choose an imported app."))
 				.font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)

@@ -257,7 +257,7 @@ struct ZagContainersView: View {
 				Section {
 					if ZagHostLibrary.guests.isEmpty && canRunGuests {
 						VStack(spacing: 12) {
-							Image(systemName: "square.stack.3d.up.fill").font(.largeTitle)
+							Image("zag.containers").font(.largeTitle)
 								.foregroundStyle(LinearGradient.zagManage)
 							Text("Add your first app").font(.title3.bold())
                             if pushed, let onImportIPA {
@@ -752,7 +752,7 @@ struct ZagContainersView: View {
         if ZagHostLibrary.guests.isEmpty && canRunGuests && groups.ready.isEmpty {
             Section {
                 VStack(spacing: 12) {
-                    Image(systemName: "square.stack.3d.up.fill").font(.largeTitle).foregroundStyle(.secondary)
+                    Image("zag.containers").font(.largeTitle).foregroundStyle(.secondary)
                     Text(ZagRuntimeTextBridge.text("No Apps")).font(.title3.bold())
                     Text(ZagRuntimeTextBridge.text("Import an IPA or choose an imported app."))
                         .foregroundStyle(.secondary).multilineTextAlignment(.center)

@@ -891,6 +891,8 @@ public struct MultitaskDockSwiftView: View {
     @EnvironmentObject var dockManager: MultitaskDockManager
     @State private var dragOffset = CGSize.zero
     @State private var isMoving: Bool = false
+    /// Build 87: the dock's frame when the current drag began.
+    @State private var dragStartFrame: CGRect?
     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
     
     // Calculate dynamic padding based on user settings
@@ -960,93 +962,59 @@ public struct MultitaskDockSwiftView: View {
 
         .ignoresSafeArea()
         .gesture(
-            DragGesture(minimumDistance: 5)
+            // Build 87: the dock (and its collapsed edge tab) follows the finger.
+            // It used to draw a SwiftUI offset inside its hosting view and move
+            // the real view only at the end; content outside the hosting view's
+            // bounds could stop drawing, so the dock seemed to stay put or
+            // vanish, then reappear where the finger ended. Now the hosting
+            // view itself moves on every update, measured in window
+            // coordinates (which do not move with it), without animation.
+            DragGesture(minimumDistance: 5, coordinateSpace: .global)
             .onChanged { value in
                 self.isMoving = true
-                self.dragOffset = value.translation
+                guard let view = dockManager.hostingController?.view else { return }
+                if self.dragStartFrame == nil {
+                    if let shown = view.layer.presentation(), !(view.layer.animationKeys() ?? []).isEmpty { view.frame = shown.frame }
+                    view.layer.removeAllAnimations()
+                    self.dragStartFrame = view.frame
+                }
+                let start = self.dragStartFrame ?? view.frame
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                UIView.performWithoutAnimation {
+                    view.frame = start.offsetBy(dx: value.translation.width, dy: value.translation.height)
+                }
+                CATransaction.commit()
             }
             .onEnded { value in
-                self.isMoving = true
-
-                let hcFrame = dockManager.hostingController?.view.frame ?? .zero
-                
-                let currentPhysicalFrame = hcFrame.offsetBy(dx: self.dragOffset.width, dy: self.dragOffset.height)
-                
-                if dockManager.isPositionChangeGesture(for: hcFrame, translation: value.translation) {
-                    let screenBounds = dockManager.keyWindow!.bounds
-                    let targetX = dockManager.calculateTargetX(isDockHidden: false, isOnRightSide: currentPhysicalFrame.midX > screenBounds.width / 2, dockWidth: dockManager.dockWidth, screenWidth: screenBounds.width)
-                    
-                    let safeAreaInsets = dockManager.safeAreaInsets
-                    let dockVerticalMargin = MultitaskDockManager.Constants.dockVerticalMargin
-                    let minY = safeAreaInsets.top + dockVerticalMargin
-                    let maxY = screenBounds.height - safeAreaInsets.bottom - currentPhysicalFrame.height - dockVerticalMargin
-                    let targetY = max(minY, min(maxY, currentPhysicalFrame.origin.y))
-                    
-                    let finalPhysicalPosition = CGPoint(x: targetX, y: targetY)
-                    
-                    let newOffset = CGSize(
-                        width: finalPhysicalPosition.x - hcFrame.origin.x,
-                        height: finalPhysicalPosition.y - hcFrame.origin.y
-                    )
-                    
-                    let animationDuration = MultitaskDockManager.Constants.longAnimationDuration
-                    
-                    withAnimation(.spring(response: animationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping)) {
-                        self.dragOffset = newOffset
-                    }
-                    
-                    DispatchQueue.main.asyncAfter(deadline: .now() + animationDuration) {
-                        dockManager.updateFrameAfterAnimation(finalOffset: newOffset)
-                        
-                        self.dragOffset = .zero
-                        
-                        self.isMoving = false
-                    }
-                    return
+                // The dock is already where the finger left it; settle from there.
+                let movedFrame = dockManager.hostingController?.view.frame ?? .zero
+                let hcFrame = self.dragStartFrame ?? movedFrame
+                self.dragStartFrame = nil
+                defer {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + MultitaskDockManager.Constants.standardAnimationDuration) { self.isMoving = false }
                 }
-                
-                if dockManager.handleSwipeToHideOrShowGesture(for: hcFrame, translation: value.translation) {
-                    withAnimation(.spring(response: MultitaskDockManager.Constants.longAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping)) {
-                        self.dragOffset = .zero
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + MultitaskDockManager.Constants.longAnimationDuration) {
-                        self.isMoving = false
-                    }
-                    return
-                }
-                
-                let screenBounds = dockManager.keyWindow!.bounds
+                guard let window = dockManager.keyWindow else { return }
+                let screenBounds = window.bounds
                 let safeAreaInsets = dockManager.safeAreaInsets
                 let dockVerticalMargin = MultitaskDockManager.Constants.dockVerticalMargin
                 let minY = safeAreaInsets.top + dockVerticalMargin
-                let maxY = screenBounds.height - safeAreaInsets.bottom - currentPhysicalFrame.height - dockVerticalMargin
-                let targetY = max(minY, min(maxY, currentPhysicalFrame.origin.y))
-                
-                let targetX: CGFloat
+                let maxY = screenBounds.height - safeAreaInsets.bottom - movedFrame.height - dockVerticalMargin
+                let targetY = max(minY, min(maxY, movedFrame.origin.y))
+
+                if dockManager.isPositionChangeGesture(for: hcFrame, translation: value.translation) {
+                    let targetX = dockManager.calculateTargetX(isDockHidden: false, isOnRightSide: movedFrame.midX > screenBounds.width / 2,
+                                                               dockWidth: dockManager.dockWidth, screenWidth: screenBounds.width)
+                    dockManager.animateFrame(to: CGRect(x: targetX, y: targetY, width: movedFrame.width, height: movedFrame.height))
+                    return
+                }
+                // Swiping outwards hides the dock; inwards from hidden shows it.
+                if dockManager.handleSwipeToHideOrShowGesture(for: hcFrame, translation: value.translation) { return }
 
                 let isOnRightSide = hcFrame.origin.x > screenBounds.width / 2
-                targetX = dockManager.calculateTargetX(isDockHidden: dockManager.isDockHidden, isOnRightSide: isOnRightSide, dockWidth: currentPhysicalFrame.width, screenWidth: screenBounds.width)
-                
-                let finalPhysicalPosition = CGPoint(x: targetX, y: targetY)
-                
-                let newOffset = CGSize(
-                    width: finalPhysicalPosition.x - hcFrame.origin.x,
-                    height: finalPhysicalPosition.y - hcFrame.origin.y
-                )
-                
-                let animationDuration = MultitaskDockManager.Constants.longAnimationDuration
-                
-                withAnimation(.spring(response: animationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping)) {
-                    self.dragOffset = newOffset
-                }
-                
-                DispatchQueue.main.asyncAfter(deadline: .now() + animationDuration) {
-                    dockManager.updateFrameAfterAnimation(finalOffset: newOffset)
-                    
-                    self.dragOffset = .zero
-                    
-                    self.isMoving = false
-                }
+                let targetX = dockManager.calculateTargetX(isDockHidden: dockManager.isDockHidden, isOnRightSide: isOnRightSide,
+                                                           dockWidth: movedFrame.width, screenWidth: screenBounds.width)
+                dockManager.animateFrame(to: CGRect(x: targetX, y: targetY, width: movedFrame.width, height: movedFrame.height))
             }
         )
         .animation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping), value: dockManager.isCollapsed)

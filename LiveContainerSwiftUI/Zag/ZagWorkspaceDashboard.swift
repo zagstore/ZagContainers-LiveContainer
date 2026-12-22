@@ -269,15 +269,15 @@ struct ZagWorkspaceDashboard: View {
 			ZagSectionTitle(title: ZagRuntimeTextBridge.text("Multitasking"))
 			VStack(spacing: 0) {
 				Toggle(isOn: Binding(get: { snapshot.fullScreen }, set: { actions.setFullScreen($0) })) {
-					Label(ZagRuntimeTextBridge.text("Open Containers Full Screen"), systemImage: "arrow.up.left.and.arrow.down.right")
+					Label(ZagRuntimeTextBridge.text("Full Screen Containers"), systemImage: "arrow.up.left.and.arrow.down.right")
 				}
 				.padding(.horizontal, 16).frame(minHeight: 52)
 				Divider().padding(.leading, 52)
 				Toggle(isOn: Binding(get: { snapshot.concurrent }, set: { if $0 { confirmTrusted = true } else { actions.setConcurrent(false) } })) {
 					Label {
 						VStack(alignment: .leading, spacing: 2) {
-							Text(ZagRuntimeTextBridge.text("Experimental Multitasking"))
-							Text(ZagRuntimeTextBridge.text("Two different apps with different profiles at once."))
+							Text(ZagRuntimeTextBridge.text("Allow Multitasking"))
+							Text(ZagRuntimeTextBridge.text("Experimental: two different apps with different profiles at once."))
 								.font(.footnote).foregroundStyle(.secondary)
 						}
 					} icon: { Image(systemName: "rectangle.on.rectangle") }

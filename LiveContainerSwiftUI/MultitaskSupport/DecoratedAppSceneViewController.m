@@ -17,13 +17,15 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) UIButton *zagMaximizeControl;
-@property(nonatomic, weak) UIVisualEffectView *zagChromeMaterial;
-@property(nonatomic, weak) UIView *zagChromeCapsule;
+@property(nonatomic) NSMutableArray<UIView *> *zagChromeCapsules;
 @property(nonatomic) bool isAppTerminationRequested;
 @property(nonatomic) UIView *zagPill;
 @property(nonatomic) UIView *zagSnapHint;
 @property(nonatomic) NSInteger zagSnapPreset;
 @property(nonatomic) CGRect zagPreKeyboardFrame;
+@property(nonatomic) CGRect zagDragStartFrame;
+@property(nonatomic) BOOL zagDragging;
+@property(nonatomic) CGRect zagLastHostFrame;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -72,8 +74,9 @@
     
 
     __weak typeof(self) weakSelf = self;
-    [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
-        if (LCSharedUtils.isIntegratedZagStore) return [weakSelf zagWindowMenu];
+    // Build 87: in Zag Store the app chip carries the menu; a title menu
+    // added a second, separate chevron in the middle of the bar.
+    if (!LCSharedUtils.isIntegratedZagStore) [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
         if(!weakSelf.appSceneVC.isAppRunning) {
             return [UIMenu menuWithTitle:NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil) children:@[]];
         } else {
@@ -106,27 +109,52 @@
         // One deliberately measured public UIKit control, rather than three
         // bar items that compete for the title's width and glass margins.
         // Zag window chrome uses neutral, uncircled glyphs in a single capsule.
+        // Build 87: one group of four controls in one custom view. On iOS 26
+        // and later the bar's own Liquid Glass is the group's only glass (our
+        // capsule adds none there; it used to add a second, nested panel).
+        // Separate native items would let the bar fold them into an overflow
+        // menu in a narrow window, hiding Close. Earlier versions keep one
+        // material capsule of our own, since their bar has no glass.
+        NSString *maxName = _isMaximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right";
         UIButton *minimize = [self zagWindowButtonWithImage:[self zagChromeImage:@"minus"] tint:UIColor.labelColor
                                                   selector:@selector(minimizeWindow) label:@"Minimize"];
-        self.zagMaximizeControl = [self zagWindowButtonWithImage:[self zagChromeImage:(_isMaximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] tint:UIColor.labelColor
+        self.zagMaximizeControl = [self zagWindowButtonWithImage:[self zagChromeImage:maxName] tint:UIColor.labelColor
                                                        selector:@selector(maximizeWindow) label:(_isMaximized ? @"Restore Window" : @"Full Screen")];
         UIButton *close = [self zagWindowButtonWithImage:[self zagChromeImage:@"xmark"] tint:UIColor.labelColor
                                                selector:@selector(zagCloseWindow) label:@"Close"];
-        // Build 84: window options (size, snapping, scale) one tap away.
-        // Build 85: Options opens the layout, scale and switch panel.
-        UIButton *options = [self zagWindowButtonWithImage:[self zagChromeImage:@"slider.horizontal.3"] tint:UIColor.labelColor
+        UIButton *options = [self zagWindowButtonWithImage:[self zagOptionsImage] tint:UIColor.labelColor
                                                  selector:@selector(zagShowOptions) label:@"Window Options"];
         UIStackView *controls = [[UIStackView alloc] initWithArrangedSubviews:@[options, minimize, self.zagMaximizeControl, close]];
         controls.axis = UILayoutConstraintAxisHorizontal;
         controls.distribution = UIStackViewDistributionFillEqually;
         controls.alignment = UIStackViewAlignmentFill;
         controls.spacing = 0;
-        CGFloat capsuleWidth = 44 * controls.arrangedSubviews.count;
-        UIView *capsule = [self zagGlassCapsuleWithContent:controls width:capsuleWidth];
-        barButtonItems = @[[[UIBarButtonItem alloc] initWithCustomView:capsule]];
+        UIView *capsule = [self zagGlassCapsuleWithContent:controls width:44 * controls.arrangedSubviews.count];
+        capsule.accessibilityIdentifier = @"zag-window-controls";
+        [capsule setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [capsule.widthAnchor constraintEqualToConstant:44 * controls.arrangedSubviews.count].active = YES;
+        barButtonItems = @[];
+        [self.navigationBar addSubview:capsule];
+        [NSLayoutConstraint activateConstraints:@[
+            [capsule.trailingAnchor constraintEqualToAnchor:self.navigationBar.trailingAnchor constant:-4],
+            [capsule.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor]]];
         // Build 85: the app and profile chip, separate from the guest's own bar.
         if (@available(iOS 16.0, *)) {
-            self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithCustomView:[ZagWindowChrome titleViewFor:self]];
+            // Build 87: the chip and the controls are laid out by the bar
+            // itself, 4 pt from the window's edges, each in one glass
+            // capsule. Bar items would get a second glass on iOS 26 and could
+            // be folded into an overflow menu in a narrow window. The chip
+            // gives way first; the controls are never compressed.
+            UIView *chip = [ZagWindowChrome titleViewFor:self];
+            UIView *chipCapsule = [self zagGlassCapsuleWithContent:chip width:MAX(chip.frame.size.width, 44)];
+            chipCapsule.accessibilityIdentifier = @"zag-window-chip";
+            [chipCapsule setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+            [self.navigationBar addSubview:chipCapsule];
+            [NSLayoutConstraint activateConstraints:@[
+                [chipCapsule.leadingAnchor constraintEqualToAnchor:self.navigationBar.leadingAnchor constant:4],
+                [chipCapsule.centerYAnchor constraintEqualToAnchor:self.navigationBar.centerYAnchor],
+                [chipCapsule.trailingAnchor constraintLessThanOrEqualToAnchor:capsule.leadingAnchor constant:-8],
+                [chipCapsule.widthAnchor constraintGreaterThanOrEqualToConstant:44]]];
             self.navigationItem.titleView = [UIView new];
         }
     }
@@ -190,6 +218,21 @@
     return [[UIImage systemImageNamed:name] imageWithConfiguration:config];
 }
 
+// Build 87: Zag Store's signature-Z sliders (the zag.sliders symbol in the
+// Store's asset catalogue), the same glyph as the Store's navigation tools.
+- (UIImage *)zagOptionsImage {
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17.0 weight:UIImageSymbolWeightSemibold];
+    UIImage *image = [UIImage imageNamed:@"zag.sliders" inBundle:NSBundle.mainBundle withConfiguration:config];
+    return image ?: [self zagChromeImage:@"slider.horizontal.3"];
+}
+
+- (void)zagShowMaximizeState:(BOOL)maximized {
+    UIImage *image = [self zagChromeImage:(maximized ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")];
+    NSString *label = NSLocalizedString(maximized ? @"Restore Window" : @"Full Screen", nil);
+    [self.zagMaximizeControl setImage:image forState:UIControlStateNormal];
+    self.zagMaximizeControl.accessibilityLabel = label;
+}
+
 - (UIButton *)zagWindowButtonWithImage:(UIImage *)image tint:(UIColor *)tint
                              selector:(SEL)selector label:(NSString *)label {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -208,6 +251,7 @@
 // hairline, so symbols keep full contrast over any guest content.
 - (UIView *)zagGlassCapsuleWithContent:(UIView *)content width:(CGFloat)width {
     UIView *capsule = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 44)];
+    capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.layer.cornerRadius = 22;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.clipsToBounds = YES;
@@ -217,42 +261,58 @@
     material.userInteractionEnabled = NO;
     [capsule addSubview:material];
     content.frame = capsule.bounds;
+    content.translatesAutoresizingMaskIntoConstraints = YES;
     content.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [capsule addSubview:content];
-    [capsule.widthAnchor constraintEqualToConstant:width].active = YES;
     [capsule.heightAnchor constraintEqualToConstant:44].active = YES;
-    [capsule setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    capsule.accessibilityIdentifier = @"zag-window-controls";
-    self.zagChromeMaterial = material;
-    self.zagChromeCapsule = capsule;
+    NSLayoutConstraint *preferred = [capsule.widthAnchor constraintEqualToConstant:width];
+    preferred.priority = UILayoutPriorityDefaultHigh;
+    preferred.active = YES;
+    if (!self.zagChromeCapsules) {
+        self.zagChromeCapsules = [NSMutableArray array];
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagApplyChromeMaterial)
+                                                   name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+    }
+    [self.zagChromeCapsules addObject:capsule];
     [self zagApplyChromeMaterial];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagApplyChromeMaterial)
-                                               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
     return capsule;
 }
 
+// One glass per group: native interactive Liquid Glass on iOS 26 and later, a
+// thin material before, and an opaque fill with a hairline under Reduce
+// Transparency, so the controls keep full contrast over any guest content.
 - (void)zagApplyChromeMaterial {
-    UIVisualEffectView *material = self.zagChromeMaterial;
-    UIView *capsule = self.zagChromeCapsule;
-    if (!material || !capsule) return;
-    if (UIAccessibilityIsReduceTransparencyEnabled()) {
-        material.effect = nil;
-        capsule.backgroundColor = UIColor.secondarySystemBackgroundColor;
-        capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-        capsule.layer.borderColor = UIColor.separatorColor.CGColor;
-        return;
+    for (UIView *capsule in self.zagChromeCapsules) {
+        UIVisualEffectView *material = (UIVisualEffectView *)capsule.subviews.firstObject;
+        if (![material isKindOfClass:UIVisualEffectView.class]) continue;
+        if (UIAccessibilityIsReduceTransparencyEnabled()) {
+            material.effect = nil;
+            capsule.backgroundColor = UIColor.secondarySystemBackgroundColor;
+            capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+            capsule.layer.borderColor = UIColor.separatorColor.CGColor;
+            continue;
+        }
+        capsule.backgroundColor = UIColor.clearColor;
+        capsule.layer.borderWidth = 0;
+        if (@available(iOS 26.0, *)) {
+            UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+            glass.interactive = YES;
+            material.effect = glass;
+        } else {
+            material.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+            capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+            capsule.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
+        }
     }
-    capsule.backgroundColor = UIColor.clearColor;
-    capsule.layer.borderWidth = 0;
-    if (@available(iOS 26.0, *)) {
-        UIGlassEffect *glass = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
-        glass.interactive = YES;
-        material.effect = glass;
-    } else {
-        material.effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
-        capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-        capsule.layer.borderColor = [UIColor.separatorColor colorWithAlphaComponent:0.35].CGColor;
-    }
+}
+
+// Build 87: a real rotation or host resize refits once the new size is final.
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    if (!LCSharedUtils.isIntegratedZagStore) return;
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [self zagHostGeometryChanged];
+    }];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
@@ -303,11 +363,17 @@
 
 // Refit after the host rotates or resizes: a maximized window fills the new
 // area; a floating one keeps its relative place, clamped inside it.
+// Build 87: device-orientation notifications also arrive when the phone is
+// only tilted (face up, face down) and the interface does not rotate; that
+// used to put a floating window back at its saved place, even mid-drag. Refit
+// only when the host area actually changed, and never during a drag.
 - (void)zagHostGeometryChanged {
     if (!self.view.superview || self.isAppTerminationRequested) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         CGRect safe = [self zagAvailableFrame];
-        if (CGRectIsEmpty(safe)) return;
+        if (CGRectIsEmpty(safe) || self.zagDragging) return;
+        if (CGRectEqualToRect(safe, self.zagLastHostFrame)) return;
+        self.zagLastHostFrame = safe;
         CGRect target;
         BOOL maximized = NO;
         if (self.isMaximized) target = safe;
@@ -344,6 +410,7 @@
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(zagHostGeometryChanged)
                                                    name:UIDeviceOrientationDidChangeNotification object:nil];
         CGRect safe = [self zagAvailableFrame];
+        self.zagLastHostFrame = safe;
         if (_isMaximized && CGRectGetWidth(safe) > 0 && CGRectGetHeight(safe) > 0) {
             self.originalFrame = CGRectMake((frame.origin.x - safe.origin.x) / safe.size.width,
                                             (frame.origin.y - safe.origin.y) / safe.size.height,
@@ -367,6 +434,14 @@
     navigationBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     UINavigationItem *navigationItem = [[UINavigationItem alloc] initWithTitle:self.title];
     navigationBar.items = @[navigationItem];
+    if (LCSharedUtils.isIntegratedZagStore) {
+        // Build 87: the bar's groups sit close to the window's edges (the
+        // window, not the screen, owns the insets); the capsules' own rounding
+        // keeps clear of the window's corners.
+        navigationBar.insetsLayoutMarginsFromSafeArea = NO;
+        navigationBar.preservesSuperviewLayoutMargins = NO;
+        navigationBar.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(0, 4, 0, 4);
+    }
     
     self.view.axis = UILayoutConstraintAxisVertical;
     self.view.backgroundColor = UIColor.systemBackgroundColor;
@@ -617,7 +692,7 @@
 // Keyboard: a floating window moves up so its lower part stays visible, and
 // returns when the keyboard hides. Full screen is left to the guest.
 - (void)zagKeyboardWillChange:(NSNotification *)note {
-    if (self.isMaximized || self.view.hidden || !self.view.window || self.isAppTerminationRequested) return;
+    if (self.isMaximized || self.view.hidden || !self.view.window || self.isAppTerminationRequested || self.zagDragging) return;
     CGRect keyboard = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect local = [self.view.superview convertRect:keyboard fromView:nil];
     CGRect frame = self.view.frame;
@@ -661,8 +736,7 @@
     self.resizeHandle.userInteractionEnabled = YES;
     [self.view layoutIfNeeded];
     [self updateOriginalFrame];
-    [self.zagMaximizeControl setImage:[self zagChromeImage:@"arrow.up.left.and.arrow.down.right"] forState:UIControlStateNormal];
-    self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(@"Full Screen", nil);
+    [self zagShowMaximizeState:NO];
     if (preset == 4) [ZagWindowGeometryBridge forgetProfile:[self zagGeometryKey] ?: @""];
     else [self zagSaveGeometry];
     self.appSceneVC.shouldSkipDebounceOnce = YES;
@@ -785,8 +859,7 @@
     }];
     if (!expanding) [self updateOriginalFrame];
     [self zagUpdateMaximizedChrome];
-    [self.zagMaximizeControl setImage:[self zagChromeImage:(expanding ? @"arrow.down.right.and.arrow.up.left" : @"arrow.up.left.and.arrow.down.right")] forState:UIControlStateNormal];
-    self.zagMaximizeControl.accessibilityLabel = NSLocalizedString(expanding ? @"Restore Window" : @"Full Screen", nil);
+    [self zagShowMaximizeState:expanding];
     [self zagSaveGeometry];
     // Use the actual, newly laid-out guest view dimensions in the existing
     // scene resize pipeline. Leave host geometry untouched by this callback.
@@ -1068,37 +1141,78 @@
     }];
 }
 
+// Build 87: direct manipulation. The frame follows the finger on every
+// gesture update: start frame plus total translation, measured in the host
+// (which does not move), with animations and implicit layer actions off.
+// Incremental deltas used to be lost whenever the clamp absorbed them, so the
+// window fell behind the finger at the edges. Persistence happens at the end.
+- (void)zagBeginDirectManipulation {
+    CALayer *shown = self.view.layer.presentationLayer;
+    if (shown && self.view.layer.animationKeys.count) self.view.frame = shown.frame;
+    [self.view.layer removeAllAnimations];
+    self.zagDragStartFrame = self.view.frame;
+    self.zagDragging = YES;
+    self.zagPreKeyboardFrame = CGRectZero;   // a window placed by hand stays where it is put
+}
+
+- (void)zagSetFrameDirectly:(CGRect)frame {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [UIView performWithoutAnimation:^{ self.view.frame = frame; }];
+    [CATransaction commit];
+}
+
 - (void)moveWindow:(UIPanGestureRecognizer*)sender {
     if(_isMaximized) return;
     
+    if (LCSharedUtils.isIntegratedZagStore) {
+        UIView *host = self.view.superview ?: self.view;
+        if (sender.state == UIGestureRecognizerStateBegan || !self.zagDragging) [self zagBeginDirectManipulation];
+        CGPoint t = [sender translationInView:host];
+        CGRect frame = CGRectOffset(self.zagDragStartFrame, t.x, t.y);
+        [self zagSetFrameDirectly:[self zagClampedFrame:frame]];
+        [self zagUpdateSnapHint:sender.state];
+        if (sender.state == UIGestureRecognizerStateEnded || sender.state == UIGestureRecognizerStateCancelled ||
+            sender.state == UIGestureRecognizerStateFailed) {
+            self.zagDragging = NO;
+            [self updateOriginalFrame];
+            if (sender.state == UIGestureRecognizerStateEnded) [self zagSnapAfterDrag];
+            else [self zagSaveGeometry];
+        }
+        return;
+    }
     CGPoint point = [sender translationInView:self.view];
     [sender setTranslation:CGPointZero inView:self.view];
-
-    if (LCSharedUtils.isIntegratedZagStore) {
-        CGRect frame = self.view.frame;
-        frame.origin.x += point.x;
-        frame.origin.y += point.y;
-        self.view.frame = [self zagClampedFrame:frame];
-        [self zagUpdateSnapHint:sender.state];
-        if (sender.state == UIGestureRecognizerStateEnded) [self zagSnapAfterDrag];
-    } else {
-        self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
-    }
+    self.view.center = CGPointMake(self.view.center.x + point.x, self.view.center.y + point.y);
     [self updateOriginalFrame];
 }
 
 - (void)resizeWindow:(UIPanGestureRecognizer*)sender {
     if(_isMaximized) return;
     
+    if (LCSharedUtils.isIntegratedZagStore) {
+        UIView *host = self.view.superview ?: self.view;
+        if (sender.state == UIGestureRecognizerStateBegan || !self.zagDragging) [self zagBeginDirectManipulation];
+        CGPoint t = [sender translationInView:host];
+        CGRect frame = self.zagDragStartFrame;
+        frame.size.width = MAX(50, frame.size.width + t.x);
+        frame.size.height = MAX(50, frame.size.height + t.y);
+        [self zagSetFrameDirectly:[self zagClampedFrame:frame]];
+        if (sender.state == UIGestureRecognizerStateEnded || sender.state == UIGestureRecognizerStateCancelled ||
+            sender.state == UIGestureRecognizerStateFailed) {
+            self.zagDragging = NO;
+            [self updateOriginalFrame];
+            [self zagSaveGeometry];
+        }
+        return;
+    }
     CGPoint point = [sender translationInView:self.view];
     [sender setTranslation:CGPointZero inView:self.view];
-
     CGRect frame = self.view.frame;
     frame.size.width = MAX(50, frame.size.width + point.x);
     frame.size.height = MAX(50, frame.size.height + point.y);
-    self.view.frame = LCSharedUtils.isIntegratedZagStore ? [self zagClampedFrame:frame] : frame;
+    self.view.frame = frame;
     [self updateOriginalFrame];
-    if (LCSharedUtils.isIntegratedZagStore && sender.state == UIGestureRecognizerStateEnded) [self zagSaveGeometry];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
