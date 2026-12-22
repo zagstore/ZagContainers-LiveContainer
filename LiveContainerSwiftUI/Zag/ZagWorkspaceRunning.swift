@@ -62,8 +62,7 @@ struct ZagRunningOverview: View {
 			Text(ZagRuntimeTextBridge.text("Running")).font(.zagRounded(.title, weight: .heavy)).accessibilityAddTraits(.isHeader)
 			if experimental { ZagChip(text: ZagRuntimeTextBridge.text("Experimental"), tint: ZagWorkspaceTheme.orange) }
 			Spacer()
-			Button(ZagRuntimeTextBridge.text("Done"), action: actions.done)
-				.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, compact: true))
+			ZagSheetCloseButton(action: actions.done)
 		}
 		.padding(.top, 8)
 	}

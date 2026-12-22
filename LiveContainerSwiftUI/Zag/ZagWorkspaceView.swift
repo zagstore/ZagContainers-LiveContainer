@@ -101,6 +101,8 @@ struct ZagWorkspaceActions {
 	var install: (String) -> Void = { _ in }
 	var importIPA: (() -> Void)? = nil
 	var showAbout: () -> Void = {}
+	/// Build 86: the hero opens the Your Workspace dashboard.
+	var showWorkspace: () -> Void = {}
 	var refreshSizes: () -> Void = {}
 }
 
@@ -156,7 +158,7 @@ struct ZagWorkspaceView: View {
 
 	private var hero: some View {
 		VStack(alignment: .leading, spacing: 14) {
-			Button(action: actions.showAbout) {
+			Button(action: actions.showWorkspace) {
 				ZagAdaptiveStack(spacing: 12) {
 					// The branded full-colour Containers artwork (Store asset).
 					Image("ZagContainers")
@@ -179,7 +181,7 @@ struct ZagWorkspaceView: View {
 				.contentShape(Rectangle())
 			}
 			.buttonStyle(.plain)
-			.accessibilityHint(Text(ZagRuntimeTextBridge.text("About Containers")))
+			.accessibilityHint(Text(ZagRuntimeTextBridge.text("Sessions, storage, signing, backups and memory")))
 
 			HStack(alignment: .bottom, spacing: 12) {
 				VStack(alignment: .leading, spacing: 0) {

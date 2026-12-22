@@ -472,3 +472,31 @@ enum ZagWorkspaceFormat {
 		return date.formatted(.dateTime.day().month(.abbreviated))
 	}
 }
+
+// MARK: Dismissal
+
+/// Zag Store's sheet dismissal control, for Containers views the Store's
+/// toolbar modifier can't reach (sheets presented from window controls).
+/// Same rendering as ZagSetupToolbarAction.close: the system close button on
+/// iOS 26, otherwise a 30 pt circular X.
+@available(iOS 16.0, *)
+struct ZagSheetCloseButton: View {
+	let action: () -> Void
+	var body: some View {
+		if #available(iOS 26.0, *) {
+			Button(role: .close, action: action)
+		} else {
+			Button(action: action) {
+				Image(systemName: "xmark")
+					.font(.system(size: 15, weight: .semibold))
+					.foregroundStyle(.secondary)
+					.frame(width: 30, height: 30)
+					.background(Color(uiColor: .tertiarySystemFill), in: Circle())
+					.frame(minWidth: 44, minHeight: 44)
+					.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Close")))
+		}
+	}
+}

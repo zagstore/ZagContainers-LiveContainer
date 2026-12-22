@@ -23,7 +23,7 @@ enum ZagWorkspaceRuntime {
 			guard let folder = vc.dataUUID, !folder.isEmpty else { continue }
 			let model = ZagHostLibrary.guests.first { $0.appInfo.relativeBundlePath == vc.bundleId }
 			let profile = model?.uiContainers.first { $0.folderName == folder }?.name
-			let hidden = dock.first { $0.appUUID == folder }?.view?.isHidden ?? false
+			let hidden = dock.first { $0.appUUID == folder }?.view.map { $0.isHidden || $0.alpha < 0.1 } ?? false   // the dock's own rule
 			let state: ZagWorkspaceSession.State = !vc.isAppRunning ? .starting : hidden ? .minimized : .running
 			let memory = vc.pid > 0 ? LCLaunchDiagnostics.initialAvailableMemory(forPID: vc.pid) : 0
 			let name = model.map { ZagGuestPreferences.displayName($0) } ?? (vc.bundleId ?? "App")

@@ -145,7 +145,7 @@ struct ZagWorkspaceDashboard: View {
 							dot: ZagWorkspaceTheme.orange)
 				}
 				if snapshot.needsResigningCount > 0 {
-					ZagChip(text: ZagRuntimeTextBridge.text("{0} need re-signing", String(snapshot.needsResigningCount)), tint: ZagWorkspaceTheme.orange)
+					ZagChip(text: resigningChip, tint: ZagWorkspaceTheme.orange)
 				}
 				if let total = storageTotal {
 					ZagChip(text: ZagRuntimeTextBridge.text("{0} used", ZagWorkspaceFormat.bytes(total)), symbol: "internaldrive")
@@ -164,6 +164,17 @@ struct ZagWorkspaceDashboard: View {
 		}
 		.frame(minWidth: 64, alignment: .leading)
 		.accessibilityElement(children: .combine)
+	}
+
+	private var resigningChip: String {
+		let n = snapshot.needsResigningCount
+		return n == 1 ? ZagRuntimeTextBridge.text("1 needs re-signing") : ZagRuntimeTextBridge.text("{0} need re-signing", String(n))
+	}
+
+	private var resigningDetail: String {
+		let n = snapshot.needsResigningCount
+		return n == 1 ? ZagRuntimeTextBridge.text("1 needs re-signing before it can open.")
+			: ZagRuntimeTextBridge.text("{0} need re-signing before they can open.", String(n))
 	}
 
 	private var storageTotal: Int64? {
@@ -212,33 +223,43 @@ struct ZagWorkspaceDashboard: View {
 
 	private func sessionRow(_ session: ZagWorkspaceSession) -> some View {
 		ZagAdaptiveStack(spacing: 12) {
-			HStack(spacing: 12) {
-				session.icon.frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-				VStack(alignment: .leading, spacing: 2) {
-					Text(session.appName).font(.subheadline.weight(.semibold)).lineLimit(1)
-					HStack(spacing: 6) {
-						ZagDot(color: ZagSessionPreview.color(session.state), dashed: session.state == .starting)
-						Text(ZagSessionPreview.stateText(session)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-					}
-				}
-			}
+			sessionIdentity(session).layoutPriority(-1)
 			Spacer(minLength: 0)
 			if session.state != .starting {
-				HStack(spacing: 8) {
-					Button(ZagRuntimeTextBridge.text(session.state == .minimized ? "Restore" : "Resume")) { actions.bringToFront(session.id) }
-						.buttonStyle(ZagWorkspaceButtonStyle(kind: .tonal, compact: true))
-					if session.state == .running {
-						Button { actions.minimize(session.id) } label: { Image(systemName: "minus") }
-							.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, compact: true))
-							.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Minimize")))
-					}
-					Button { actions.close(session.id) } label: { Image(systemName: "xmark") }
-						.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, compact: true))
-						.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Close")))
-				}
+				// Controls keep their full labels; the name gives way instead.
+				sessionControls(session).fixedSize()
 			}
 		}
 		.padding(.horizontal, 16).padding(.vertical, 10)
+	}
+
+	private func sessionIdentity(_ session: ZagWorkspaceSession) -> some View {
+		HStack(spacing: 12) {
+			session.icon.frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+			VStack(alignment: .leading, spacing: 2) {
+				Text(session.appName).font(.subheadline.weight(.semibold)).lineLimit(1)
+				HStack(spacing: 6) {
+					ZagDot(color: ZagSessionPreview.color(session.state), dashed: session.state == .starting)
+					Text(ZagSessionPreview.stateText(session)).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+				}
+			}
+		}
+	}
+
+	private func sessionControls(_ session: ZagWorkspaceSession) -> some View {
+		let title = ZagRuntimeTextBridge.text(session.state == .minimized ? "Restore" : "Resume")
+		return HStack(spacing: 8) {
+			Button(title) { actions.bringToFront(session.id) }
+				.buttonStyle(ZagWorkspaceButtonStyle(kind: .tonal, compact: true))
+			if session.state == .running {
+				Button { actions.minimize(session.id) } label: { Image(systemName: "minus") }
+					.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, compact: true))
+					.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Minimize")))
+			}
+			Button { actions.close(session.id) } label: { Image(systemName: "xmark") }
+				.buttonStyle(ZagWorkspaceButtonStyle(kind: .plain, compact: true))
+				.accessibilityLabel(Text(ZagRuntimeTextBridge.text("Close")))
+		}
 	}
 
 	// MARK: Multitasking
@@ -385,7 +406,7 @@ struct ZagWorkspaceDashboard: View {
 							Text(ZagRuntimeTextBridge.text("{0} of {1} apps signed for this Zag Store", String(signed), String(snapshot.installedCount)))
 								.font(.subheadline.weight(.semibold))
 							if snapshot.needsResigningCount > 0 {
-								Text(ZagRuntimeTextBridge.text("{0} need re-signing before they can open.", String(snapshot.needsResigningCount)))
+								Text(resigningDetail)
 									.font(.footnote).foregroundStyle(.secondary)
 							}
 						}

@@ -50,7 +50,12 @@ struct ZagStoreGuide: View {
 			}
 			.navigationTitle("Add or Update Apps")
 			.navigationBarTitleDisplayMode(.inline)
-			.toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+			.toolbar {
+				ToolbarItem(placement: .navigationBarTrailing) {
+					if #available(iOS 16.0, *) { ZagSheetCloseButton { dismiss() } }
+					else { Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel(Text("Close")) }
+				}
+			}
 			.alert("Zag Store Unavailable", isPresented: $unavailable) {
 				Button("OK", role: .cancel) {}
 			} message: {
@@ -62,47 +67,52 @@ struct ZagStoreGuide: View {
 }
 
 struct ZagHostAbout: View {
+	/// The Store's shared dismissal control (circular X); nil outside the Store.
+	var dismissal: ((AnyView, @escaping () -> Void) -> AnyView)? = nil
 	let clean: () -> Void
 	@Environment(\.dismiss) private var dismiss
 
 	var body: some View {
-		NavigationView {
-			List {
-                Section {
-                    Text(ZagRuntimeTextBridge.text("Profiles separate app data, but guests share runtime storage. They are not separate iOS security sandboxes."))
-                        .foregroundStyle(.secondary)
-                }
+		Group {
+			if #available(iOS 16.0, *) {
+				NavigationStack { closable(AnyView(ZagContainersInfo(clean: { dismiss(); clean() }, licences: Self.licences))) }
+			} else {
+				NavigationView { closable(AnyView(legacyList)) }.navigationViewStyle(.stack)
+			}
+		}
+	}
 
-				Section {
-					ZagValueRow(title: "Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")
-					ZagValueRow(title: "Team", value: ZagHostIdentity.teamIdentifier ?? "Unknown")
-					if let expiry = ZagHostIdentity.expirationDate {
-						ZagValueRow(title: "Embedded profile", value: expiry.formatted(date: .abbreviated, time: .omitted))
-					}
-				} footer: {
-					Text("Check Signed Apps in Zag Store for the current expiry and renewal options. A refresh can extend the installed profile without changing the embedded date.")
-				}
-				Section {
-					Button { dismiss(); clean() } label: { Label("Clean Up Temporary Files", systemImage: "sparkles") }
-				} footer: {
-					Text("Removes temporary transfers and exports. Installed apps and their profiles stay in place.")
-				}
-				Section("Open Source") {
-					Link("LiveContainer · AGPL v3", destination: URL(string: "https://github.com/LiveContainer/LiveContainer")!)
-					Link("Zag Containers Source", destination: URL(string: "https://github.com/zagstore/ZagStore/tree/feature/zag-containers/ZagContainers")!)
-					NavigationLink("Licences and Notices") {
-						ScrollView {
-							Text(verbatim: Self.licences).font(.footnote).textSelection(.enabled).padding()
-						}
-						.navigationTitle("Licences and Notices")
-					}
+	/// Build 86: Zag Store's own circular X, never a Done button. Outside the
+	/// Store (standalone runtime) the same glyph and size are drawn locally.
+	private func closable(_ content: AnyView) -> AnyView {
+		if let dismissal { return dismissal(content, { dismiss() }) }
+		return AnyView(content.toolbar {
+			ToolbarItem(placement: .navigationBarTrailing) {
+				if #available(iOS 16.0, *) { ZagSheetCloseButton { dismiss() } }
+				else { Button { dismiss() } label: { Image(systemName: "xmark.circle.fill") }.accessibilityLabel(Text("Close")) }
+			}
+		})
+	}
+
+	private var legacyList: some View {
+		List {
+			Section {
+				Text(ZagRuntimeTextBridge.text("Profiles separate app data, but guests share runtime storage. They are not separate iOS security sandboxes."))
+					.foregroundStyle(.secondary)
+			}
+			Section {
+				ZagValueRow(title: "Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")
+				ZagValueRow(title: "Team", value: ZagHostIdentity.teamIdentifier ?? "Unknown")
+				if let expiry = ZagHostIdentity.expirationDate {
+					ZagValueRow(title: "Embedded profile", value: expiry.formatted(date: .abbreviated, time: .omitted))
 				}
 			}
-			.navigationTitle(LCSharedUtils.isIntegratedZagStore() ? ZagRuntimeTextBridge.text("About Containers") : "About Zag Containers")
-			.navigationBarTitleDisplayMode(.inline)
-			.toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+			Section {
+				Button { dismiss(); clean() } label: { Label("Clean Up Temporary Files", systemImage: "sparkles") }
+			}
 		}
-		.navigationViewStyle(.stack)
+		.navigationTitle(LCSharedUtils.isIntegratedZagStore() ? ZagRuntimeTextBridge.text("About Containers") : "About Zag Containers")
+		.navigationBarTitleDisplayMode(.inline)
 	}
 
 	private static let licences: String = {

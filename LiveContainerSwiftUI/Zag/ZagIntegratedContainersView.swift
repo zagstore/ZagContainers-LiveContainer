@@ -138,6 +138,11 @@ public struct ZagContainerPagePresentation {
     /// Re-sign All). Each still goes through the Store's review and the
     /// runtime's confirmation; nothing is installed unattended.
     public var installQueue: (([String]) -> Void)? = nil
+    /// Build 86: the Store's Memory Management page, pushed from Your Workspace.
+    public var memory: (() -> AnyView)? = nil
+    /// Build 86: the Store's shared dismissal control (circular X), applied to
+    /// a sheet's content with the action that dismisses it.
+    public var dismissal: ((AnyView, @escaping () -> Void) -> AnyView)? = nil
     public init(search: Binding<String>, about: Binding<Bool>,
                 row: @escaping (ZagContainerRowPresentation) -> AnyView,
                 header: @escaping (ZagContainerSectionPresentation) -> AnyView,
@@ -146,11 +151,14 @@ public struct ZagContainerPagePresentation {
                 catalog: [ZagContainerCatalogItem] = [],
                 restore: Binding<Bool> = .constant(false),
                 signer: ((URL) -> Data?)? = nil,
-                installQueue: (([String]) -> Void)? = nil) {
+                installQueue: (([String]) -> Void)? = nil,
+                memory: (() -> AnyView)? = nil,
+                dismissal: ((AnyView, @escaping () -> Void) -> AnyView)? = nil) {
         self.search = search; self.about = about; self.row = row
         self.header = header; self.pill = pill; self.list = list
         self.catalog = catalog; self.restore = restore; self.signer = signer
         self.installQueue = installQueue
+        self.memory = memory; self.dismissal = dismissal
     }
 }
 

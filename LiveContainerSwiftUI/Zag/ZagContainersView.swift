@@ -28,6 +28,13 @@ struct ZagContainersView: View {
 	@State private var pending: Pending?
 	@State private var orphans: [ZagHostLibrary.Orphan] = []
 	@State private var sizes: [String: Int64] = [:]
+	/// Build 86: per app, the installed bundle and its profiles' data.
+	@State private var storage: [String: (app: Int64, data: Int64)]?
+	@State private var backupStats: (count: Int, bytes: Int64) = (0, 0)
+	@State private var showDashboard = false
+	@State private var dashboardGuest: String?
+	@State private var showMemory = false
+	@AppStorage("ZagStore.containersFullScreen") private var containersFullScreen = false
 	@State private var recovered = false
 	@State private var showGuide = false
 	@State private var showAbout = false
@@ -115,7 +122,9 @@ struct ZagContainersView: View {
         .tint(presentation == nil ? Color.blue : Color.primary)
         .sheet(isPresented: $showGuide) { ZagStoreGuide() }
         .sheet(isPresented: $showOverview) { if #available(iOS 16.0, *) { overviewSheet } }
-        .sheet(isPresented: presentation?.about ?? $showAbout) { ZagHostAbout { recoverNow(report: true) } }
+        .sheet(isPresented: presentation?.about ?? $showAbout) {
+            ZagHostAbout(dismissal: presentation?.dismissal) { recoverNow(report: true) }
+        }
         .overlay {
             if let busy {
                 ProgressView(busy).padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -390,6 +399,7 @@ struct ZagContainersView: View {
                 ZagGuestDetailView(presentation: presentation, model: model)
             }
         }
+        .navigationDestination(isPresented: $showDashboard) { dashboardPage(presentation) }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
             // Session states (starting, minimized) change without a dock event.
             if !activeDockProfiles.isEmpty { sessionTick &+= 1 }
@@ -480,8 +490,152 @@ struct ZagContainersView: View {
         actions.install = { id in presentation.catalog.first { $0.id == id }?.install() }
         actions.importIPA = onImportIPA
         actions.showAbout = { presentation.about.wrappedValue = true }
+        actions.showWorkspace = { showDashboard = true }
         actions.refreshSizes = { Task { await refresh() } }
         return actions
+    }
+
+    // MARK: Build 86 Your Workspace
+
+    @available(iOS 16.0, *)
+    private func dashboardPage(_ presentation: ZagContainerPagePresentation) -> some View {
+        let _ = sessionTick
+        let _ = activeDockProfiles
+        return ScrollView {
+            ZagThemeReader {
+                ZagWorkspaceDashboard(snapshot: dashboardSnapshot(presentation), actions: dashboardActions(presentation))
+            }
+        }
+        .refreshable { await refresh() }
+        .background(ZagThemeReader { ZagWorkspaceGround() })
+        .navigationTitle(ZagRuntimeTextBridge.text("Your Workspace"))
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: Binding(
+            get: { dashboardGuest.flatMap(guestModel) != nil },
+            set: { if !$0 { dashboardGuest = nil } })) {
+            if let model = dashboardGuest.flatMap(guestModel) {
+                ZagGuestDetailView(presentation: presentation, model: model)
+            }
+        }
+        .navigationDestination(isPresented: $showMemory) {
+            if let memory = presentation.memory { memory() }
+        }
+        .task { if storage == nil { await refresh() } }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in
+            if !activeDockProfiles.isEmpty { sessionTick &+= 1 }
+        }
+    }
+
+    /// Any guest running or starting: the runtime refuses data operations.
+    private var dataLocked: Bool {
+        ZagHostLibrary.profileMaintenanceActive || ZagGuestSwitch.inProgress || ZagGuestSwitch.launchClaimed || !ZagGuestSwitch.running().isEmpty
+    }
+
+    /// Installed apps with a Store source, for Refresh All (re-sign every app).
+    @available(iOS 16.0, *)
+    private func refreshItems(_ presentation: ZagContainerPagePresentation) -> [ZagContainerCatalogItem] {
+        ZagHostLibrary.guests.compactMap { model in
+            presentation.catalog.filter { $0.bundleIdentifier == model.appInfo.bundleIdentifier() }
+                .max { $0.version.compare($1.version, options: .numeric) == .orderedAscending }
+        }
+    }
+
+    @available(iOS 16.0, *)
+    private func dashboardSnapshot(_ presentation: ZagContainerPagePresentation) -> ZagWorkspaceDashboardSnapshot {
+        let workspace = workspaceSnapshot(presentation)
+        let all = ZagHostLibrary.guests
+        var snapshot = ZagWorkspaceDashboardSnapshot()
+        snapshot.sessions = workspace.sessions
+        snapshot.sessionLimit = workspace.sessionLimit
+        snapshot.fullScreen = containersFullScreen
+        snapshot.concurrent = concurrentMode
+        snapshot.savedWindows = all.flatMap(\.uiContainers).filter { ZagGuestPreferences.windowFrame(profile: $0.folderName) != nil }.count
+        if let storage {
+            snapshot.storage = all.compactMap { model in
+                let path = model.appInfo.relativeBundlePath ?? ""
+                guard let measured = storage[path] else { return nil }
+                return ZagWorkspaceStorageItem(id: path, name: ZagGuestPreferences.displayName(model), appBytes: measured.app,
+                                               dataBytes: measured.data, profileCount: model.uiContainers.count,
+                                               icon: AnyView(ZagGuestIcon(model: model, side: 64)))
+            }.sorted { $0.appBytes + $0.dataBytes > $1.appBytes + $1.dataBytes }
+        }
+        snapshot.unusedBytes = orphans.reduce(0) { $0 + $1.size }
+        snapshot.unusedCount = orphans.count
+        snapshot.backupCount = backupStats.count
+        snapshot.backupBytes = backupStats.bytes
+        snapshot.backupFolderAvailable = ZagHostLibrary.automaticBackupFolder != nil
+        snapshot.autoBackupApps = all.filter { ZagGuestPreferences.backsUpBeforeUpdate($0.appInfo.relativeBundlePath ?? "") }.count
+        snapshot.installedCount = workspace.installedCount
+        snapshot.profileCount = workspace.profileCount
+        snapshot.favoriteCount = all.filter { favorites.contains($0.appInfo.relativeBundlePath ?? "") }.count
+        snapshot.signedCount = workspace.signedCount
+        snapshot.needsResigningCount = workspace.needsResigningCount
+        snapshot.refreshableCount = presentation.installQueue == nil ? 0 : refreshItems(presentation).count
+        snapshot.updates = workspace.updates
+        snapshot.teamIdentifier = ZagHostIdentity.teamIdentifier
+        snapshot.profileExpiry = ZagHostIdentity.expirationDate
+        snapshot.canRun = workspace.canRun
+        snapshot.enabled = workspace.enabled
+        snapshot.dataLocked = dataLocked
+        snapshot.lowMemory = workspace.lowMemory
+        snapshot.memoryAvailable = presentation.memory != nil
+        return snapshot
+    }
+
+    @available(iOS 16.0, *)
+    private func dashboardActions(_ presentation: ZagContainerPagePresentation) -> ZagWorkspaceDashboardActions {
+        let workspace = workspaceActions(presentation)
+        var actions = ZagWorkspaceDashboardActions()
+        actions.bringToFront = { ZagWorkspaceRuntime.bringToFront($0) }
+        actions.minimize = { ZagWorkspaceRuntime.minimize($0); sessionTick &+= 1 }
+        actions.close = { ZagWorkspaceRuntime.close($0); sessionTick &+= 1 }
+        actions.closeAll = { confirmCloseAll = true }
+        actions.setFullScreen = { containersFullScreen = $0 }
+        actions.setConcurrent = { concurrentMode = $0 }
+        actions.resetWindows = {
+            for container in ZagHostLibrary.guests.flatMap(\.uiContainers) {
+                ZagGuestPreferences.setWindowFrame(nil, profile: container.folderName)
+            }
+            sessionTick &+= 1
+        }
+        actions.manage = { dashboardGuest = $0 }
+        actions.deleteUnused = {
+            for orphan in orphans { deleteOrphan(orphan) }
+            Task { await refresh() }
+        }
+        actions.backUpAll = { Task { await backUpEverything() } }
+        actions.shareBackups = {
+            let files = ZagHostLibrary.guests.flatMap { ZagHostLibrary.automaticBackups($0) }
+            if !files.isEmpty { ZagShare.present(files) }
+        }
+        actions.update = workspace.update
+        actions.updateAll = workspace.updateAll
+        actions.resignAll = workspace.resignAll
+        let refreshIDs = refreshItems(presentation).map(\.id)
+        if !refreshIDs.isEmpty, let queue = presentation.installQueue { actions.refreshAll = { queue(refreshIDs) } }
+        actions.measure = { await self.refresh() }
+        if presentation.memory != nil { actions.memory = { showMemory = true } }
+        return actions
+    }
+
+    /// Every profile of every app, one archive each, offered together in the
+    /// share sheet. Refused while any guest runs or starts.
+    private func backUpEverything() async {
+        guard busy == nil, !dataLocked else { return }
+        var files: [URL] = []
+        for model in ZagHostLibrary.guests {
+            for container in model.uiContainers {
+                busy = ZagRuntimeTextBridge.text("Backing up “{0}”…", container.name)
+                do { files.append(try await ZagHostLibrary.backup(container, of: model)) }
+                catch {
+                    busy = nil
+                    message = (ZagRuntimeTextBridge.text("Couldn’t Back Up"), error.localizedDescription)
+                    return
+                }
+            }
+        }
+        busy = nil
+        if !files.isEmpty { ZagShare.present(files) }
     }
 
     @available(iOS 16.0, *)
@@ -959,10 +1113,25 @@ struct ZagContainersView: View {
 			(model.appInfo.relativeBundlePath ?? "", [LCPath.bundlePath.appendingPathComponent(model.appInfo.relativeBundlePath ?? "-")]
 				+ model.uiContainers.map { LCPath.dataPath.appendingPathComponent($0.folderName) })
 		}
-		let computed = await Task.detached(priority: .utility) {
-			Dictionary(targets.map { ($0.0, $0.1.reduce(Int64(0)) { $0 + ZagHostLibrary.size(of: $1) }) }, uniquingKeysWith: { a, _ in a })
+		let backupRoot = ZagHostLibrary.automaticBackupFolder
+		let (split, backups) = await Task.detached(priority: .utility) { () -> ([String: (app: Int64, data: Int64)], (count: Int, bytes: Int64)) in
+			var result: [String: (app: Int64, data: Int64)] = [:]
+			for (key, urls) in targets where result[key] == nil {
+				let app = urls.first.map { ZagHostLibrary.size(of: $0) } ?? 0
+				result[key] = (app, urls.dropFirst().reduce(Int64(0)) { $0 + ZagHostLibrary.size(of: $1) })
+			}
+			var count = 0, bytes: Int64 = 0
+			if let root = backupRoot, let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .isSymbolicLinkKey]) {
+				for case let file as URL in walker where file.pathExtension == ZagDataArchive.fileExtension {
+					count += 1
+					bytes += Int64((try? file.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0) + ZagHostLibrary.size(of: file)
+				}
+			}
+			return (result, (count, bytes))
 		}.value
-		sizes = computed
+		storage = split
+		backupStats = backups
+		sizes = split.mapValues { $0.app + $0.data }
 	}
 }
 
