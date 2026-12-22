@@ -1238,11 +1238,9 @@ struct ZagGuestDetailView: View {
                 }
             }
         }
-        .background {
-            NavigationLink(isActive: $pushProfiles) {
-                ZagGuestDetailView(presentation: presentation, model: model, showsProfiles: true)
-            } label: { EmptyView() }
-            .opacity(0).accessibilityHidden(true)
+        // Build 86: a destination on the stack, not a hidden isActive link.
+        .navigationDestination(isPresented: $pushProfiles) {
+            ZagGuestDetailView(presentation: presentation, model: model, showsProfiles: true)
         }
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in stateTick &+= 1 }
         .alert(ZagRuntimeTextBridge.text("Remove the app and keep its data?"), isPresented: $confirmKeep) {

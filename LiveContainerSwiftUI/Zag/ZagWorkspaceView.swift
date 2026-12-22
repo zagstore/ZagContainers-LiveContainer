@@ -158,11 +158,11 @@ struct ZagWorkspaceView: View {
 		VStack(alignment: .leading, spacing: 14) {
 			Button(action: actions.showAbout) {
 				ZagAdaptiveStack(spacing: 12) {
-					RoundedRectangle(cornerRadius: 12, style: .continuous)
-						.fill(LinearGradient(colors: [Color(red: 0.05, green: 0.37, blue: 1), Color(red: 0.42, green: 0.18, blue: 1), Color(red: 0.95, green: 0.16, blue: 0.89)],
-											 startPoint: .topLeading, endPoint: .bottomTrailing))
+					// The branded full-colour Containers artwork (Store asset).
+					Image("ZagContainers")
+						.resizable().scaledToFit()
 						.frame(width: 44, height: 44)
-						.overlay(Image(systemName: "shippingbox.fill").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white))
+						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 						.accessibilityHidden(true)
 					VStack(alignment: .leading, spacing: 2) {
 						Text(ZagRuntimeTextBridge.text("Your Workspace")).font(.zagRounded(.title3)).foregroundStyle(.primary)
